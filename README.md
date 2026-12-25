@@ -37,11 +37,11 @@ The demo creates two fictional models with two effort levels each in a temporary
 The optional T3 Code and Orca adapters depend on the installed version and its local data formats. These commands inspect local state. Read [Privacy and local inputs](docs/usage.md) before using real data.
 
 ```sh
-python3 bin/agent-model-brief --host t3 --items --focus code
+python3 bin/agent-model-brief --host t3 --recommend --focus code
 python3 bin/agent-model-brief --host orca --items --focus reasoning --json
 ```
 
-For T3, copy two IDs from your own list. The example assumes a task with a capability gap. Replace the variables with the actual acceptance criterion and evidence.
+For a routine T3 dispatch, start with [full-pool automatic selection](docs/usage.md#routine-execution). Use an explicit task standard only when meeting it is sufficient for acceptance. If manual comparison is needed, copy two IDs from your own list. The example assumes a task with a capability gap. Replace the variables with the actual acceptance criterion and evidence.
 
 ```sh
 python3 bin/agent-model-brief --host t3 --flow gap --focus code \

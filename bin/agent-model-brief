@@ -596,13 +596,23 @@ def latest_outcomes(host: str) -> dict:
     return latest
 
 
-def load_outcomes(host: str) -> dict:
+def load_outcomes(host: str, *, proofs=()) -> dict:
     summary = {}
-    for (provider, model, focus, effort, _), (verdict, _, _) in latest_outcomes(host).items():
+    checked = {}
+    for (provider, model, focus, effort, filename), (verdict, _, digest) in latest_outcomes(host).items():
         stats = summary.setdefault((provider, model), {}).setdefault(focus, {})
         counts = stats.setdefault(effort, {"pass": 0, "miss": 0})
         if verdict in ("pass", "miss"):
             counts[verdict] += 1
+            if verdict == "pass" and digest in proofs:
+                if filename not in checked:
+                    try:
+                        with Path(filename).open("rb") as stream:
+                            checked[filename] = hashlib.file_digest(stream, "sha256").hexdigest()
+                    except OSError:
+                        checked[filename] = None
+                if checked[filename] == digest:
+                    counts.setdefault("proofs", []).append(digest)
         else:
             # Keep denominators separate across different tasks.
             counts.setdefault("coverage", []).append(verdict)
@@ -1095,7 +1105,7 @@ def previous_t3_target(days: int, now: datetime) -> tuple[str, str] | None:
         return None
 
 
-def collect_brief(days: int, provider_filter: str | None, host: str) -> dict[str, Any]:
+def collect_brief(days: int, provider_filter: str | None, host: str, *, proofs=()) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     settings = load_json(T3_SETTINGS) or {}
     provider_instances = settings.get("providerInstances") or {}
@@ -1105,7 +1115,7 @@ def collect_brief(days: int, provider_filter: str | None, host: str) -> dict[str
     bench_index, ttl_days, bench_updated_at = build_benchmark_index(bench_doc)
     receipt_health = {}
     t3_receipts = load_t3_receipts(days, now, health=receipt_health)
-    outcomes = load_outcomes(host)
+    outcomes = load_outcomes(host, proofs=proofs)
     observed = t3_windows(days, now) if host != "orca" else {}
     local = local_windows(now) if host != "orca" else {}
     orca_receipts, orca_unpinned = load_orca_receipts(days, now)
@@ -1685,6 +1695,7 @@ def select_t3_target(
     joint: bool = False,
     auto_selected: bool = False,
     saved_choice: bool = False,
+    reserved=(),
 ) -> dict[str, Any]:
     """Validate a selection. Only explicitly equivalent routine pairs may compete on quota."""
     if core and routine is not None:
@@ -1752,15 +1763,21 @@ def select_t3_target(
         raise ValueError("mixed candidate tiers; choose one by task evidence before validation")
     if not eligible:
         raise ValueError("All supplied candidates are quota-exhausted")
+    effort = candidates[0][2]
     if len(candidates) > 1:
         if not equivalent or routine is None or len({c[2] for c in candidates}) != 1:
             raise ValueError("select one by task fit; --equivalent requires --routine and the same effort")
         if all(m["quota"].get("pressure") == "conserve" for _, m in resolved if m["quota"]["selectionWeight"] > 0):
             raise ValueError("all equivalent candidates under quota pressure: include another pool or select one with --no-peer")
-        best = max(weight for weight, _ in eligible)
-        if sum(weight == best for weight, _ in eligible) > 1:
-            raise ValueError("quota tie: choose one by task evidence and cost, not list order")
-    effort = candidates[0][2]
+        # A legacy quota-only comparison has no host or measured input.
+        scored = bool(data.get("host_mode")) or any(
+            m.get("leaderboards") or any(effort in records for records in m.get("specialty_outcomes", {}).values())
+            for _,m in resolved
+        )
+        if not scored:
+            best = max(weight for weight,_ in eligible)
+            if sum(weight == best for weight,_ in eligible) > 1:
+                raise ValueError("quota tie: choose one by task evidence and cost, not list order")
     if not joint and routine == 2 and effort in ELEVATED:
         validate_routine_high(resolved[:len(candidates)], effort, focuses, high_risk, effort_reason,
                               against, no_peer, model_reason)
@@ -1768,6 +1785,16 @@ def select_t3_target(
         raise ValueError("--high-risk applies only to a selected conditional Tier 2 effort")
     if len(candidates) > 1:
         validate_equivalence(resolved, effort, focuses, model_reason)
+        if scored:
+            if not focuses:
+                raise ValueError("--equivalent requires a task --focus; use --item or --auto")
+            tables = item_tables(dict(data, host_mode="t3"), focuses, core, reserved=reserved)
+            keys = [items.identity("t3", p, m["slug"], effort) for p, m in resolved]
+            if any(k not in tables["capability"] for k in keys):
+                raise ValueError("unavailable item in --equivalent selection")
+            selected = items.choose(tables, keys, True)
+            eligible = [(weight,target) for weight,target in eligible
+                        if items.identity("t3",target["providerInstanceId"],target["model"],effort) == selected]
     if not joint and any(c[2] in {"xhigh", "max", "ultra", "persistent"} for c in candidates) and not (effort_reason or "").strip():
         raise ValueError("add --effort-reason with the specific risk a lower effort might miss "
                          "or the user's explicit request")
@@ -1844,7 +1871,7 @@ def native_arguments(target):
     return dict(model=target["model"], reasoning_effort=effort, fork_turns="none")
 
 
-def item_tables(data, focuses, core):
+def item_tables(data, focuses, core, **options):
     def needs_probe(provider, slug, options):
         try:
             guard_target(data, dict(providerInstanceId=provider, model=slug, options=options),
@@ -1854,14 +1881,29 @@ def item_tables(data, focuses, core):
         return False
 
     return items.registry(data, focuses or list(FOCUS_METRICS), bool(core),
-                          needs_probe if data["host_mode"] == "t3" else None)
+                          needs_probe if data["host_mode"] == "t3" else None, **options)
 
 
-def resolve_items(data, args):
-    """Validate the exact catalog keys before crossing the existing launch boundary."""
-    tables = item_tables(data, args.focus, args.core)
+def check_tradeoff(tables, selected, peer, tradeoff):
+    """A cheaper comparator can be separate from a required independent review peer."""
+    choices = items.alternatives(tables, selected)
+    if tradeoff:
+        alternative, why = tradeoff
+        if alternative not in choices or len(set(re.findall(r"[^\W_]", why.casefold()))) < 4:
+            raise ValueError("use --tradeoff with a current lower-cost comparator and the acceptance risk")
+    if choices and not tradeoff and peer not in choices:
+        alt = items.delta(tables, selected, choices[0])
+        raise ValueError(f"full pool: consider {alt['item']} (selected minus alternative: "
+                         f"USD={alt['extra_usd']}, seconds={alt['extra_seconds']}, scores={alt['gain']}). "
+                         "Use --auto or single selection with that peer or --tradeoff ITEM REASON")
+
+
+def resolve_items(data, args, decision):
+    """Evaluate the full host catalog even when the caller supplies a pair."""
+    tables = item_tables(data, args.focus, args.core, sufficient=args.sufficient,
+                         reserved=decision.get("reserved_models", ()), advisory=bool(args.review_of))
     caps = tables["capability"]
-    keys = args.item + ([args.peer] if args.peer else [])
+    keys = (args.item or []) + ([args.peer] if args.peer else [])
     if len(set(keys)) != len(keys) or any(k not in caps for k in keys):
         raise ValueError("duplicate or unavailable item for this role; check --items")
     reason = args.no_peer or args.model_reason or ""
@@ -1869,10 +1911,17 @@ def resolve_items(data, args):
     if (not sep or criterion.strip() == proof.strip()
             or any(len(re.findall(r"[^\W_]", part)) < 4 for part in (criterion, proof))):
         raise ValueError("supply 'acceptance criterion | evidence for this item' via --model-reason or --no-peer")
-    if args.equivalent or len(args.item)>1:
-        if args.core or args.review_of or args.no_peer or args.peer or len(keys) < 2:
-            raise ValueError("automatic choice requires multiple routine items, without a peer or review")
-        selected = items.choose(tables, keys, args.equivalent)
+    if args.auto or args.equivalent or len(args.item)>1:
+        if args.core or args.review_of or args.no_peer or args.peer or (not args.auto and len(keys)<2):
+            raise ValueError("automatic choice requires routine work without a peer or review")
+        if args.auto:
+            recommendation = tables["recommendation"]
+            selected = recommendation["item"]
+            if not selected:
+                raise ValueError(f"full pool: {recommendation['reason']}; inspect --items and compare explicitly")
+            keys = tables["eligible"]
+        else:
+            selected = items.choose(tables, keys, args.equivalent)
         pools = [tables["cost"][k]["pool"] for k in [selected,*keys]]
         if (tables["pools"][pools[0]].get("pressure") == "conserve"
                 and not any(p != pools[0] and tables["pools"][p].get("pressure") != "conserve" for p in pools)):
@@ -1882,6 +1931,40 @@ def resolve_items(data, args):
         raise ValueError("compare one --item with --peer or explain --no-peer")
     elif args.peer and caps[args.peer]["availability"] != "ready":
         raise ValueError("peer unavailable; choose a feasible peer or explain --no-peer")
+    elif caps[args.item[0]]["availability"] in ("reserved","unavailable"):
+        raise ValueError("reserved or unavailable item")
+    elif not args.sample_only:
+        check_tradeoff(tables, args.item[0], args.peer, args.tradeoff)
+
+
+def check_legacy_choice(data, args, target, decision):
+    """Use the same full-pool comparison for legacy triples with priced evidence."""
+    if args.sample_only or args.allow_meta or len(args.candidate) > 1:
+        return
+    if not args.tradeoff and not any(m.get("leaderboards") for p in data["providers"] for m in p["models"]):
+        return
+    effort = next(iter(target["options"].values()), "-")
+    key = items.identity("t3",target["providerInstanceId"],target["model"],effort)
+    tables = item_tables(data,args.focus,args.core,reserved=decision.get("reserved_models", ()),
+                         advisory=bool(args.review_of))
+    if key not in tables["capability"]:
+        return
+    peer = None
+    if args.against:
+        instance, entry = resolve_candidate(data,*args.against[:2],exact=bool(args.reuse_choice))
+        peer=items.identity("t3",instance,entry["slug"],args.against[2])
+    if not args.focus:
+        # A union of unrelated domains can hide a valid specialist. Request the
+        # actual scope if any one domain would change the comparison.
+        for focus, values in tables["capability"][key]["metrics"].items():
+            if not values:
+                continue
+            scoped = item_tables(data,[focus],args.core,reserved=decision.get("reserved_models", ()))
+            choices = items.alternatives(scoped, key)
+            if choices and peer not in choices:
+                raise ValueError(f"alternative in {focus}: {choices[0]}; specify --focus with --item")
+        return
+    check_tradeoff(tables,key,peer,args.tradeoff)
 
 
 def main() -> int:
@@ -1908,7 +1991,13 @@ def main() -> int:
     parser.add_argument("--native", action="store_true", help="Emit explicit Codex spawn arguments, without launching.")
     parser.add_argument("--flow", metavar="FACTS|@FILE",
                         help="Offline decision, e.g. product,data,ui or conflict or workers=3. Required with --candidate.")
+    parser.add_argument("--auto", action="store_true", help="Evaluate the full T3 pool for a routine dispatch. Returns a target only.")
+    parser.add_argument("--sufficient", action="append", metavar="METRIC=MIN",
+                        help="Declare a sufficient task standard per focus for --items or --auto. Repeat for multiple conditions.")
+    parser.add_argument("--tradeoff", nargs=2, metavar=("ITEM", "REASON"),
+                        help="Explain why a lower-cost full-pool alternative cannot satisfy this decision.")
     parser.add_argument("--items", action="store_true", help="Show capability and cost by item. Add --json for both tables.")
+    parser.add_argument("--recommend", action="store_true", help="Show the full-pool recommendation, evidence and alternatives without the full inventory.")
     parser.add_argument("--item", action="append", help="Exact T3 item ID from --items. Requires --flow and --focus.")
     parser.add_argument("--peer", help="Alternative item ID for a joint selection.")
     parser.add_argument("--pace", action="store_true", help="Show quota guidance only for the selected host.")
@@ -1921,7 +2010,7 @@ def main() -> int:
     parser.add_argument("--focus", action="append",
                         help="Show specialist evidence. Repeat or separate dimensions with commas.")
     parser.add_argument("--equivalent", action="store_true",
-                        help="Same tier and effort only. For quota ties supply --model-reason 'common criterion | comparable evidence'.")
+                        help="For legacy triples use the same tier and effort. For ties supply --model-reason 'common criterion | comparable evidence'.")
     parser.add_argument("--candidate", nargs=3, action="append", metavar=("PROVIDER", "MODEL", "EFFORT"),
                         help="Validate one T3 target chosen by task evidence. Use '-' only for fixed effort.")
     parser.add_argument("--core", nargs="?", const="pool", choices=("pool", *CORE_DECISIONS),
@@ -1964,6 +2053,24 @@ def main() -> int:
         help="Include legacy models and meta-router/orchestrator profiles.",
     )
     args = parser.parse_args()
+    if args.recommend:
+        if not args.focus or args.provider:
+            parser.error("--recommend requires --focus and the full pool")
+        args.items=True
+    if args.auto:
+        if (args.host != "t3" or not args.flow or not args.focus or not args.model_reason or args.items
+                or args.item or args.peer or args.candidate or args.against or args.no_peer or args.provider
+                or args.core or args.review_of or args.routine or args.equivalent or args.allow_meta or args.all
+                or args.tradeoff or args.sample_only or args.save_choice or args.reuse_choice or args.json
+                or args.effort_reason or args.high_risk or args.pace or args.record_outcome):
+            parser.error("--auto needs --host t3 --flow ... --focus ... --model-reason 'criterion | evidence' without preselection")
+        args.candidate = []
+    if args.sufficient and (not (args.items or args.auto) or not args.focus or args.provider or args.core):
+        parser.error("--sufficient requires full-pool --items or --auto with explicit focuses, outside core decisions")
+    if args.tradeoff and (not (args.item or args.candidate or args.reuse_choice)
+                          or args.sample_only or args.allow_meta or args.equivalent
+                          or len(args.item or args.candidate or [])>1):
+        parser.error("--tradeoff applies only to a single selected item")
     if args.items and (args.host == "all" or args.flow or args.candidate or args.item or args.routine
                        or args.pace or args.allow_meta or args.all or args.record_outcome or args.reuse_choice):
         parser.error("--items is read-only; choose --host t3 or orca and optionally --focus, --core, --provider, --json")
@@ -1984,7 +2091,7 @@ def main() -> int:
         args.focus = list(dict.fromkeys(item.strip() for arg in args.focus for item in arg.split(",")))
         if any(f not in FOCUS_METRICS for f in args.focus):
             parser.error("unknown --focus; choose from " + ", ".join(FOCUS_METRICS))
-    if args.native and (not (args.candidate or args.reuse_choice) or args.sample_only or args.allow_meta):
+    if args.native and (not (args.candidate or args.reuse_choice or args.auto) or args.sample_only or args.allow_meta):
         parser.error("--native requires a validated named Codex target, not a login probe")
     if args.effort is not None and not args.reuse_choice:
         parser.error("--effort is only for --reuse-choice; new candidates specify their effort directly")
@@ -2016,7 +2123,10 @@ def main() -> int:
                     parser.error("choice needs a bound independent review at the current stage")
                 if args.reuse_choice:
                     agent_state.reuse_choice(args.reuse_choice, state, decision, args)
-            if not args.candidate:
+            if args.auto and (decision.get("action") != "dispatch" or decision.get("independent")
+                              or decision.get("core") or "probe-required" in decision.get("facts", [])):
+                parser.error("--auto is for routine dispatch only; use manual selection for reviews, core decisions or probes")
+            if not args.candidate and not args.auto:
                 if (args.core or args.routine or args.provider or args.focus or args.against or args.review_of
                         or args.no_peer or args.equivalent or args.model_reason or args.effort_reason or args.allow_meta or args.all):
                     parser.error("use --flow alone for offline planning; use --candidate to validate a dispatch")
@@ -2039,7 +2149,7 @@ def main() -> int:
         parser.error("specify --routine 1/2 or --core DECISION for automatic selection")
     if args.core and not args.items and (args.host != "t3" or args.routine or args.provider or args.json or args.equivalent):
         parser.error("--core requires the full T3 catalog without --routine, --provider, --json or --equivalent")
-    if not args.candidate and any(v is not None for v in (args.review_of, args.against, args.model_reason,
+    if not args.candidate and not args.auto and any(v is not None for v in (args.review_of if not args.recommend else None, args.against, args.model_reason,
                                                            args.no_peer, args.effort_reason)):
         parser.error("review and selection arguments require --candidate")
     if args.focus and not (args.items or args.item) and (args.json or (args.candidate and args.routine != 2)):
@@ -2052,15 +2162,24 @@ def main() -> int:
                                 or args.provider or args.focus or args.json or args.all or args.allow_meta):
         parser.error("use --record-outcome alone with a specific --host")
     try:
-        data = collect_brief(days=max(7 if args.candidate else 1, args.days), provider_filter=None if args.candidate else args.provider, host=args.host)
+        proof_ids = {spec.rpartition("=")[2] for spec in args.sufficient or []
+                     if re.fullmatch(r"local/[a-z]+=[a-f0-9]{64}",spec)}
+        data = collect_brief(days=max(7 if args.candidate or args.auto else 1, args.days),
+                             provider_filter=None if args.candidate else args.provider, host=args.host,
+                             **({"proofs": proof_ids} if proof_ids else {}))
     except ValueError as exc:
         parser.error(str(exc))
     if args.items:
         try:
-            tables = item_tables(data, args.focus, args.core)
+            if args.review_of and args.sufficient:
+                raise ValueError("independent review uses advisory comparison, not a price floor")
+            tables = item_tables(data, args.focus, args.core, sufficient=args.sufficient,
+                                 advisory=bool(args.provider or args.review_of))
         except ValueError as exc:
             parser.error(str(exc))
-        print(json.dumps(tables,ensure_ascii=False,indent=2) if args.json else items.render(tables))
+        if args.recommend and args.json:
+            tables=items.summary(tables)
+        print(json.dumps(tables,ensure_ascii=False,indent=2) if args.json else items.render(tables,compact=args.recommend))
     elif args.pace:
         print("\n".join(quota_guidance(data)) or "No matching quota data.")
     elif args.record_outcome:
@@ -2071,21 +2190,22 @@ def main() -> int:
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         print(f"Recorded {recorded} new or revised specialty outcome(s).")
-    elif args.candidate:
+    elif args.candidate or args.auto:
         try:
             if args.reuse_choice:
                 agent_state.check_reuse(data,args)
-            if args.item:
-                resolve_items(data,args)
+            if args.item or args.auto:
+                resolve_items(data, args, decision)
             target = select_t3_target(
                 data,
                 args.candidate,
-                joint=bool(args.item),
+                joint=bool(args.item or args.auto),
                 saved_choice=bool(args.reuse_choice),
+                reserved=decision.get("reserved_models", ()),
                 allow_meta=args.allow_meta,
                 routine=args.routine,
                 equivalent=args.equivalent,
-                auto_selected=bool(args.item and len(args.item)>1),
+                auto_selected=bool(args.auto or (args.item and len(args.item)>1)),
                 core=args.core,
                 focuses=args.focus,
                 effort_reason=args.effort_reason,
@@ -2095,6 +2215,8 @@ def main() -> int:
                 model_reason=args.model_reason,
                 no_peer=args.no_peer,
             )
+            if not (args.item or args.auto):
+                check_legacy_choice(data, args, target, decision)
             aliases = {target["model"]} | {m["name"] for p in data["providers"] for m in p["models"]
                                          if m["slug"] == target["model"]}
             if aliases.intersection(decision.get("reserved_models", [])):

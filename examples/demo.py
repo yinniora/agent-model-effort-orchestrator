@@ -30,7 +30,7 @@ def main():
         write(root / ".t3/userdata/settings.json", {"providerInstances": {"sample": {}}})
         option = {"id": "effort", "role": "reasoning", "options": [{"id": "low"}, {"id": "high"}]}
         models = [{"slug": n, "name": n, "capabilities": {"optionDescriptors": [option]}} for n in names]
-        write(root / ".t3/caches/sample.json", {"models": models, "enabled": True})
+        write(root / ".t3/caches/sample.json", {"models": models, "enabled": True, "status": "ready"})
         write(root / ".agent-model-effort-orchestrator/cache/live-model-benchmarks.json",
               {"models": {n: {"family": n, "tier": "workhorse"} for n in names}})
 
