@@ -1,0 +1,122 @@
+[
+  [
+    "short-followup",
+    "Short status question",
+    "quick",
+    "direct"
+  ],
+  [
+    "count",
+    "Count synthetic rows",
+    "script",
+    "script"
+  ],
+  [
+    "application",
+    "Design an application across domains",
+    "product,data,ui",
+    "independent_design"
+  ],
+  [
+    "copy",
+    "Fix a label",
+    "quick",
+    "direct"
+  ],
+  [
+    "review-logic",
+    "Reconcile conflicting records",
+    "conflict",
+    "crosscheck"
+  ],
+  [
+    "isolated-search",
+    "Independent reviews requested",
+    "workers=5",
+    "dispatch"
+  ],
+  [
+    "budget-only",
+    "Quota pressure on a quick question",
+    "quick,pressure",
+    "direct"
+  ],
+  [
+    "worthwhile",
+    "Partition a batch",
+    "separable,benefit",
+    "dispatch"
+  ],
+  [
+    "no-savings",
+    "Avoid needless handoff",
+    "separable",
+    "direct"
+  ],
+  [
+    "access",
+    "Missing access",
+    "gap",
+    "dispatch"
+  ],
+  [
+    "unknown-receipt",
+    "Check a receipt",
+    "external,uncertain",
+    "reconcile"
+  ],
+  [
+    "unchanged",
+    "Verified package",
+    "external,script",
+    "script"
+  ],
+  [
+    "restore",
+    "Changed recovery procedure",
+    "external,training-change",
+    "crosscheck"
+  ],
+  [
+    "causal",
+    "Validate a causal assumption",
+    "causal",
+    "crosscheck"
+  ],
+  [
+    "new-criterion",
+    "Choose an error bound",
+    "statistics",
+    "crosscheck"
+  ],
+  [
+    "new-code",
+    "Review a bounded change",
+    "review",
+    "crosscheck"
+  ],
+  [
+    "wake",
+    "Progress only",
+    "progress",
+    "ack"
+  ],
+  [
+    "conflict-without-role",
+    "No eligible reviewer",
+    "conflict,unavailable",
+    "hold"
+  ],
+  [
+    "no-dispatch",
+    "Delegation disabled",
+    "review,solo",
+    "hold"
+  ],
+  [
+    "reviewer",
+    "Child worker",
+    "child,conflict",
+    "direct"
+  ]
+]

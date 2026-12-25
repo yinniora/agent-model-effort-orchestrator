@@ -1,0 +1,17 @@
+# Only source and public documentation belong in this checkout.
+*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/AGENTS.md
+!/bin/
+!/bin/agent-model-brief
+!/bin/t3-model-brief
+!/bin/agent_*.py
+!/docs/
+!/docs/*.md
+!/examples/
+!/examples/demo.py
+!/tests/
+!/tests/test_*.py
+!/tests/pipeline_cases.json

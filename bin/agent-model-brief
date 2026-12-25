@@ -1,0 +1,2131 @@
+#!/usr/bin/env python3
+"""Shared model brief. Writes only via explicit flow updates, saved choices and outcomes.
+
+Serves both T3 Code and Orca orchestration from the same evidence sources:
+- Shared benchmark cache: ~/.agent-model-effort-orchestrator/cache/live-model-benchmarks.json
+- Account-level live quota snapshots & T3 full catalogs: ~/.t3/caches/*.json + ~/.t3/userdata/settings.json
+- Orca live installed agents & launchable models: `orca agent installed/models --environment local --json`
+- Combined 7-day local receipts: T3 SQLite (~/.t3/userdata/statev2.sqlite) + Orca SQLite (orchestration.db)
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_pipeline as pipeline
+import agent_leaderboards as boards
+import agent_items as items
+
+HOME = Path.home()
+T3_SETTINGS = HOME / ".t3" / "userdata" / "settings.json"
+T3_CACHES_DIR = HOME / ".t3" / "caches"
+T3_SQLITE = HOME / ".t3" / "userdata" / "statev2.sqlite"
+ORCA_DATA_DIR = Path(
+    os.environ.get("ORCA_USER_DATA_PATH")
+    or (HOME / "Library" / "Application Support" / "orca")
+)
+ORCA_SQLITE = ORCA_DATA_DIR / "orchestration.db"
+BENCHMARK_CACHE = HOME / ".agent-model-effort-orchestrator" / "cache" / "live-model-benchmarks.json"
+QODER_WINDOWS = HOME / ".agent-model-effort-orchestrator" / "cache" / "qoder-context-windows.json"
+OUTCOMES = HOME / ".agent-model-effort-orchestrator" / "cache" / "specialty-outcomes.jsonl"
+CHECK_METHODS = ("test", "script", "diff", "spot-check", "review")
+CORE_DECISIONS = pipeline.CORE
+
+LOCAL_TZ = datetime.now().astimezone().tzinfo or timezone.utc
+QUOTA_STALE_HOURS = 6
+QUOTA_TZ = timezone.utc
+WEEKEND_WEIGHT = 1.0
+QUOTA_STOP = 98
+DEFAULT_BENCHMARK_TTL_DAYS = 7
+
+# Canonical provider mapping between T3 Code instanceId and Orca agent id
+T3_TO_ORCA_AGENT = pipeline.T3_TO_ORCA_AGENT
+ORCA_TO_T3_INSTANCE = pipeline.ORCA_TO_T3_INSTANCE
+# Providers with finite account-level quota windows; missing telemetry falls back to neutral 0.90, not 1.00.
+METERED_QUOTA_PROVIDERS = {"antigravity", "codex", "claudeAgent"}
+QODER_META_TOKENS = ("旗舰", "高级", "基础", "机密", "(ultra)", "(pro)", "(standard)", "(confidential)")
+
+
+def detect_meta_router(provider_key: str, slug: str, name: str, bench_entry: dict[str, Any] | None) -> bool:
+    if bench_entry and bench_entry.get("is_meta_router"):
+        return True
+    if slug.lower().startswith("gemini-pro-orchestrator"):
+        return True
+    if provider_key == "acpRegistry_qoder_cli":
+        low = name.lower()
+        return low.strip() in ("auto", "自动") or any(tok in low for tok in QODER_META_TOKENS)
+    return False
+
+
+def load_json(path: Path) -> Any:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        if " " in s and "T" not in s and len(s) == 19:
+            s = s.replace(" ", "T") + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def fmt_local_time(dt: datetime | None) -> str:
+    if not dt:
+        return "-"
+    return dt.astimezone(LOCAL_TZ).strftime("%m-%d %H:%M")
+
+
+def fmt_age(dt: datetime | None, now: datetime) -> tuple[str, float | None]:
+    if not dt:
+        return "unknown", None
+    sec = max(0.0, (now - dt).total_seconds())
+    hours = sec / 3600.0
+    if sec < 90:
+        return f"{int(sec)}s", hours
+    if sec < 5400:
+        return f"{int(sec // 60)}m", hours
+    if hours < 48:
+        return f"{hours:.1f}h", hours
+    return f"{int(hours // 24)}d", hours
+
+
+def resolve_orca_cmd() -> str | None:
+    env_cmd = os.environ.get("ORCA_CLI_COMMAND")
+    if env_cmd and Path(env_cmd).exists():
+        return env_cmd
+    if os.environ.get("ORCA_DEV_REPO_ROOT"):
+        dev = shutil.which("orca-dev")
+        if dev:
+            return dev
+    for name in ("orca", "orca-ide"):
+        found = shutil.which(name)
+        if found and found != "/usr/bin/orca":
+            return found
+    return None
+
+
+def run_orca_json(orca_cmd: str, args: list[str], timeout: float = 5.0) -> tuple[bool, Any, str | None]:
+    try:
+        proc = subprocess.run(
+            [orca_cmd, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return False, None, type(exc).__name__
+    raw = (proc.stdout or "").strip()
+    if not raw:
+        return False, None, "CLI returned no JSON"
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        return False, None, "Invalid CLI response"
+    if isinstance(doc, dict) and doc.get("ok") is True:
+        return True, doc.get("result"), None
+    err_obj = doc.get("error") if isinstance(doc, dict) else None
+    if isinstance(err_obj, dict):
+        code = err_obj.get("code") or "error"
+        return False, doc, code if re.fullmatch("[a-z_]{1,48}", str(code)) else "error"
+    return False, doc, f"exit={proc.returncode}"
+
+
+def probe_orca_catalog(orca_cmd: str | None) -> dict[str, Any]:
+    if not orca_cmd:
+        return {"reachable": False, "error": "orca CLI not found", "agents": {}}
+    ok, res, err = run_orca_json(orca_cmd, ["agent", "installed", "--environment", "local", "--json"])
+    if not ok or not isinstance(res, dict):
+        return {"reachable": False, "error": err or "orca unreachable", "agents": {}}
+    agents_out: dict[str, Any] = {}
+    for ag in res.get("agents") or []:
+        if not isinstance(ag, dict) or not ag.get("id"):
+            continue
+        aid = str(ag["id"])
+        m_ok, m_res, m_err = run_orca_json(
+            orca_cmd, ["agent", "models", "--environment", "local", "--agent", aid, "--json"]
+        )
+        if m_ok and isinstance(m_res, dict):
+            models = list(m_res.get("models") or [])
+            agents_out[aid] = {
+                "id": aid,
+                "name": ag.get("name") or aid,
+                "default": bool(ag.get("default")),
+                "supports_model_flag": True,
+                "origin": m_res.get("origin"),
+                "models": models,
+                "error": None,
+            }
+        else:
+            agents_out[aid] = {
+                "id": aid,
+                "name": ag.get("name") or aid,
+                "default": bool(ag.get("default")),
+                "supports_model_flag": False,
+                "origin": None,
+                "models": [],
+                "error": m_err,
+            }
+    return {"reachable": True, "error": None, "agents": agents_out}
+
+
+def summarize_error_msg(failure: dict[str, Any] | None, title: str | None) -> str:
+    if not isinstance(failure, dict):
+        msg = str(title or "error")
+        low = msg.lower()
+        if "usage limit" in low or "quota" in low:
+            return "usage_limit"
+        if "504" in msg or "gateway time-out" in low:
+            return "504 Gateway Time-out"
+        if "423" in msg or "draining" in low:
+            return "423 instance draining"
+        if "max_tokens" in low:
+            return "tool call interrupted by max_tokens"
+        return msg[:60]
+    fclass = str(failure.get("class") or "")
+    msg = str(failure.get("message") or title or "")
+    low = msg.lower()
+    if fclass == "usage_limit" or "usage limit" in low or "quota" in low:
+        return "usage_limit"
+    if "504" in msg or "gateway time-out" in low:
+        return "504 Gateway Time-out"
+    if "423" in msg or "draining" in low:
+        return "423 instance draining"
+    if "max_tokens" in low:
+        return "tool call interrupted by max_tokens"
+    if "stream" in low and "interrupt" in low:
+        return "stream_interruption"
+    clean = re.sub(r"<[^>]+>", " ", msg)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:70] if clean else (fclass or "error")
+
+
+def build_benchmark_index(bench_doc: dict[str, Any] | None) -> tuple[dict[str, tuple[str, dict[str, Any]]], int, str | None]:
+    if not isinstance(bench_doc, dict):
+        return {}, DEFAULT_BENCHMARK_TTL_DAYS, None
+    ttl_days = int(bench_doc.get("ttl_days") or DEFAULT_BENCHMARK_TTL_DAYS)
+    updated_at = bench_doc.get("updated_at")
+    models = bench_doc.get("models") or {}
+    index: dict[str, tuple[str, dict[str, Any]]] = {}
+    for key, entry in models.items():
+        if not isinstance(entry, dict):
+            continue
+        candidates = [key, entry.get("display_name")] + list(entry.get("aliases") or [])
+        for c in candidates:
+            if isinstance(c, str) and c.strip():
+                alias = c.strip().lower()
+                if alias in index and index[alias][0] != key:
+                    raise ValueError(f"ambiguous benchmark alias: {alias}")
+                index[alias] = (key, entry)
+    return index, ttl_days, updated_at
+
+
+def classify_freshness(fetched_at: str | None, ttl_days: int, now: datetime) -> tuple[str, int | None]:
+    if not fetched_at:
+        return "MISSING", None
+    dt = parse_iso(fetched_at)
+    if dt is None:
+        try:
+            dt = datetime.strptime(fetched_at, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ)
+        except Exception:
+            return "STALE", None
+    age_days = max(0, int((now - dt).total_seconds() // 86400))
+    if age_days >= ttl_days:
+        return f"STALE({age_days}d)", age_days
+    return f"FRESH({age_days}d)", age_days
+
+
+def weighted_days(start: datetime, end: datetime) -> float:
+    """Integrate partial calendar days in UTC, including mid-day resets."""
+    cursor, end = start.astimezone(QUOTA_TZ), end.astimezone(QUOTA_TZ)
+    total = 0.0
+    while cursor < end:
+        midnight = cursor.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        stop = min(midnight, end)
+        total += (stop - cursor) / timedelta(days=1) * (1 if cursor.weekday() < 5 else WEEKEND_WEIGHT)
+        cursor = stop
+    return total
+
+
+def weekly_pace(used: float, reset: datetime, observed: datetime) -> dict | None:
+    start = reset - timedelta(days=7)
+    if not start + timedelta(hours=1) <= observed < reset:
+        return None
+    elapsed = weighted_days(start, observed)
+    total = 5 + 2 * WEEKEND_WEIGHT
+    progress = elapsed / total * 100
+    expected = QUOTA_STOP * elapsed / total
+    ahead = used - expected
+    # Require both a relative and absolute lead so early rounding cannot trigger diversion.
+    pressure = "normal"
+    if (ahead >= 10 and used >= 1.25 * expected) or (used >= 85 and ahead >= 5):
+        pressure = "conserve"
+    elif ahead >= 5 and used >= 1.10 * expected:
+        pressure = "watch"
+    return {
+        "pressure": pressure,
+        "usedPercent": round(used, 2),
+        "elapsedPercent": round(progress, 2),
+        "budgetPercent": round(expected, 2),
+        "aheadPoints": round(ahead, 2),
+        "perWorkday": round(used / elapsed, 2),
+        "remainingPerWorkday": round(max(0, QUOTA_STOP - used) / (total - elapsed), 2),
+        "resetsAt": reset.isoformat(),
+        "observedAt": observed.isoformat(),
+    }
+
+
+def evaluate_windows(usage_limits: dict[str, Any] | None, now: datetime,
+                     observed: datetime | None = None) -> list[dict[str, Any]]:
+    if not isinstance(usage_limits, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for w in usage_limits.get("windows") or []:
+        if not isinstance(w, dict):
+            continue
+        used = w.get("usedPercent")
+        resets_dt = parse_iso(w.get("resetsAt"))
+        past_reset = bool(resets_dt and resets_dt <= now)
+        if not isinstance(used, (int, float)) or isinstance(used, bool) or not 0 <= used <= 100:
+            used = None
+        if past_reset:
+            state = "PAST_RESET"
+        elif used is None:
+            state = "UNKNOWN"
+        elif used >= QUOTA_STOP:
+            state = "EXHAUSTED"
+        elif used >= 85:
+            state = "TIGHT"
+        else:
+            state = "OK"
+        pace = None
+        if (w.get("windowDurationMins") == 7 * 24 * 60 and state in ("OK", "TIGHT")
+                and resets_dt and observed and -timedelta(minutes=5) <= now - observed <= timedelta(hours=QUOTA_STALE_HOURS)):
+            pace = weekly_pace(used, resets_dt, min(now, observed))
+        out.append(
+            {
+                "id": w.get("id"),
+                "kind": w.get("kind"),
+                "label": w.get("label"),
+                "usedPercent": round(float(used), 1) if used is not None else None,
+                "resetsAt": w.get("resetsAt"),
+                "resetsLocal": fmt_local_time(resets_dt),
+                "state": state,
+                "windowDurationMins": w.get("windowDurationMins"),
+                "weeklyPace": pace,
+            }
+        )
+    return out
+
+
+def quota_pool(provider_key: str, slug: str) -> str:
+    if provider_key == "antigravity":
+        return "antigravity/gemini" if slug.lower().startswith("gemini") else "antigravity/3p"
+    return provider_key
+
+
+def model_quota_status(provider_key: str, slug: str, windows: list[dict[str, Any]], fresh: bool) -> dict[str, Any]:
+    pool = quota_pool(provider_key, slug)
+    relevant = windows
+    if provider_key == "antigravity":
+        prefix = pool.split("/")[1]
+        relevant = [w for w in windows if str(w.get("id") or "").startswith(prefix)]
+    if not relevant:
+        if provider_key in METERED_QUOTA_PROVIDERS:
+            return {"state": "UNKNOWN", "summary": "missing-window", "remainingPercent": None,
+                    "selectionWeight": 0.9, "pool": pool, "pressure": "unknown"}
+        return {"state": "UNREPORTED", "summary": "unreported", "remainingPercent": None,
+                "selectionWeight": 0.9, "pool": pool, "pressure": "unknown"}
+    # Reset samples no longer constrain the other windows of the pool.
+    had_reset = any(w["state"] == "PAST_RESET" for w in relevant)
+    relevant = [w for w in relevant if w["state"] != "PAST_RESET"] or relevant
+    priority = {"EXHAUSTED": 4, "TIGHT": 3, "UNKNOWN": 2, "PAST_RESET": 1, "OK": 0}
+    worst = max(relevant, key=lambda w: priority.get(w["state"], 0))
+    state = worst["state"]
+    # An exhausted window with a known future reset remains blocked until reset.
+    blocked = any(w["state"] == "EXHAUSTED" and (fresh or parse_iso(w["resetsAt"])) for w in relevant)
+    remaining = None
+    # Pace is separate from availability. Never turn a forecast into a hard quota block.
+    weight = 0.9
+    if fresh and all(w["state"] in ("OK", "TIGHT", "EXHAUSTED") for w in relevant):
+        remaining = round(100 - max(w["usedPercent"] for w in relevant), 1)
+        weight = round(0.8 + remaining / 500, 4)
+        if had_reset:
+            if state == "OK":
+                state = "PAST_RESET"
+            weight = min(weight, 0.9)
+    if blocked:
+        weight = 0.0
+    elif not fresh:
+        state = "STALE"
+    pressure = "blocked" if blocked else "unknown"
+    pace = None
+    if fresh and not blocked:
+        pace = max((w["weeklyPace"] for w in relevant if w.get("weeklyPace")),
+                   key=lambda p: p["aheadPoints"], default=None)
+        pressure = pace["pressure"] if pace else ("normal" if remaining is not None else "unknown")
+        if had_reset and pressure == "normal":
+            pressure = "unknown"
+        # A tight short window overrides a healthy week. A week nearly over can be on budget.
+        if any(w["state"] == "TIGHT" and not w.get("weeklyPace") for w in relevant):
+            pressure = "conserve"
+        weight = round(weight * {"watch": 0.9, "conserve": 0.65}.get(pressure, 1.0), 4)
+    parts = []
+    for w in relevant:
+        pct = f"{w['usedPercent']:.0f}%" if w["usedPercent"] is not None else "?"
+        reset = f" rst {w['resetsLocal']}" if w["resetsLocal"] != "-" and (w["usedPercent"] or 0) >= 85 else ""
+        parts.append(f"{w['id']}:{pct}{reset}")
+    return {"state": state, "summary": ", ".join(parts), "remainingPercent": remaining,
+            "selectionWeight": weight, "weeklyPace": pace, "pool": pool, "pressure": pressure}
+
+
+def quota_guidance(data: dict, *, core: bool = False) -> list[str]:
+    """Show pool pressure once per pool, including in the short selection views."""
+    lines = []
+    pools = {m["quota"]["pool"]: m["quota"] for p in data["providers"] for m in p["models"]
+             if m["quota"].get("pool") and not m.get("is_meta_router")}
+    for pool, q in pools.items():
+        pace = q.get("weeklyPace")
+        if pace:
+            lines.append(f"{pool} {q['pressure']} @{fmt_local_time(parse_iso(pace['observedAt']))} | week used {pace['usedPercent']:g}% vs "
+                         f"budget {pace['budgetPercent']:g}% | points/workday {pace['perWorkday']:g} "
+                         f"vs remaining {pace['remainingPerWorkday']:g} | reset {fmt_local_time(parse_iso(pace['resetsAt']))}")
+        elif q["pressure"] in ("conserve", "blocked"):
+            lines.append(f"{pool} {q['pressure']} | {q['summary']}")
+        elif not core:
+            lines.append(f"{pool} {q['state']} | no reliable weekly pace")
+    if any(q["pressure"] == "conserve" for q in pools.values()):
+        lines.append("Conserve: prefer a less pressured pool at equal quality. To retain a busy pool, "
+                     "compare across pools via --against and --model-reason or explain --no-peer. Never reduce task quality for quota.")
+    return lines
+
+
+def extract_t3_reasoning_option(model_obj: dict[str, Any]) -> dict[str, Any] | None:
+    caps = model_obj.get("capabilities") or {}
+    for desc in caps.get("optionDescriptors") or []:
+        if not isinstance(desc, dict):
+            continue
+        did = str(desc.get("id") or "")
+        if desc.get("role") == "reasoning" or did in ("thought_level", "reasoningEffort", "reasoning_effort"):
+            opts = [str(o.get("id")) for o in (desc.get("options") or []) if isinstance(o, dict) and o.get("id")]
+            return {
+                "id": did,
+                "options": opts,
+                "default": desc.get("currentValue"),
+            }
+    return None
+
+
+def extract_orca_reasoning_option(model_obj: dict[str, Any]) -> dict[str, Any] | None:
+    efforts = model_obj.get("efforts") or []
+    opts = [str(e.get("value")) for e in efforts if isinstance(e, dict) and e.get("value")]
+    if not opts:
+        return None
+    return {
+        "id": "effort",
+        "options": opts,
+        "default": model_obj.get("defaultEffort") or model_obj.get("declaredDefaultEffort"),
+    }
+
+
+# Select evidence by task, never by provider or model name. Scores are observations,
+# not a cross-harness ranking. Free-text cache notes are only leads.
+FOCUS_METRICS = {
+    "gui": ("osworld", "osworld_note"),
+    "image": ("swe_bench_multimodal",),
+    "audio": (), "video": (),
+    "context": ("graphwalks_bfs_f1", "graphwalks_256k_1m_bfs_f1"),
+    "code": ("swe_atlas", "deepswe_v1_1", "swe_bench_multimodal"),
+    "terminal": ("terminal_bench_4_1",),
+    "reasoning": ("aa_intelligence_index", "epoch_eci", "vals_index", "hle_diamond_max"),
+    "data": ("data_analytics_bench",),
+    "language": (),
+    "extraction": (),
+}
+
+
+def t3_windows(days: int, now: datetime) -> dict:
+    """Last observed windows, never attributed to the current selection of a mixed thread."""
+    if not T3_SQLITE.exists():
+        return {}
+    cutoff = (now - timedelta(days=days)).isoformat()
+    try:
+        con = sqlite3.connect(f"file:{T3_SQLITE}?mode=ro", uri=True, timeout=2)
+        try:
+            rows = con.execute("""
+                SELECT a.provider_instance_id, json_extract(r.payload_json,'$.modelSelection.model'),
+                       json_extract(t.payload_json,'$.tokenUsage.maxTokens'), t.started_at
+                FROM orchestration_v2_projection_provider_turns t
+                JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=t.run_attempt_id
+                JOIN orchestration_v2_projection_runs r ON r.run_id=a.run_id
+                WHERE t.started_at >= ? AND t.status='completed' AND a.provider_instance_id=r.provider_instance_id
+                UNION ALL
+                SELECT t.provider_instance_id, min(json_extract(r.payload_json,'$.modelSelection.model')),
+                       json_extract(t.payload_json,'$.contextUsage.maxTokens'), t.updated_at
+                FROM orchestration_v2_projection_provider_threads t
+                JOIN orchestration_v2_projection_runs r USING(provider_thread_id)
+                WHERE t.updated_at >= ? AND t.driver!='codex'
+                GROUP BY t.provider_thread_id
+                HAVING count(DISTINCT json_extract(r.payload_json,'$.modelSelection.model'))=1
+                ORDER BY 4
+            """, (cutoff, cutoff))
+            return {(p, m): {"reported": w, "observed_at": ts} for p, m, w, ts in rows
+                    if m and type(w) is int and w > 0}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+
+
+def codex_windows(catalog: dict, config: dict) -> dict:
+    estimates = {}
+    for m in catalog.get("models", []):
+        cap = m.get("max_context_window")
+        raw = config.get("model_context_window") or m.get("context_window") or cap
+        pct = m.get("effective_context_window_percent")
+        if not raw or not pct or not m.get("slug"):
+            continue
+        info = {"default": m.get("context_window"), "cap": cap, "configured": config.get("model_context_window")}
+        if config.get("model_context_window") and not cap and raw > (info["default"] or 0):
+            info["warning"] = "verify-cap"
+        elif cap and raw > cap:
+            info["warning"] = "above-cap"
+        else:
+            info["estimated_usable"] = raw * pct // 100
+            limit = config.get("model_auto_compact_token_limit") or m.get("auto_compact_token_limit")
+            info["estimated_compact"] = min(raw * 9 // 10, limit) if limit else raw * 9 // 10
+        estimates[m["slug"]] = info
+    return estimates
+
+
+def local_windows(now: datetime) -> dict:
+    result = {}
+    try:
+        import tomllib
+        with (HOME / ".codex/config.toml").open("rb") as f:
+            config = tomllib.load(f)
+        catalog = load_json(HOME / ".codex/models_cache.json") or {}
+        result["codex"] = codex_windows(catalog, config)
+    except (ImportError, OSError, ValueError, TypeError, AttributeError):
+        pass
+    settings = load_json(HOME / ".qoder/settings.json") or {}
+    selection = settings.get("model")
+    prefs = (selection.get("preferences") or {}) if isinstance(selection, dict) else {}
+    snapshot = load_json(QODER_WINDOWS) or {}
+    provider = "acpRegistry_qoder_cli"
+    cache = load_json(T3_CACHES_DIR / f"{provider}.json") or {}
+    ts = parse_iso(snapshot.get("checked_at"))
+    fresh = (ts and timedelta(0) <= now - ts <= timedelta(days=8)
+             and cache.get("version") == snapshot.get("version"))
+    result[provider] = {}
+    for m in cache.get("models", []):
+        slug = m["slug"]
+        value = prefs.get("qoder/" + slug, {}).get("contextWindow")
+        item = {"configured": value} if value else {}
+        probe = snapshot.get("models", {}).get(slug)
+        if (fresh and isinstance(probe, dict) and probe.get("configured") == value
+                and probe.get("name") == m.get("name") and type(probe.get("window")) is int
+                and type(probe.get("buffer")) is int and 0 <= probe["buffer"] < probe["window"]):
+            item.update(native=probe["window"], compact_buffer=probe["buffer"], checked_at=snapshot["checked_at"])
+        result[provider][slug] = item
+    return result
+
+
+def valid_verdict(value: str) -> bool:
+    if value in ("pass", "miss"):
+        return True
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,12}/[1-9][0-9]{0,11}", value):
+        return False
+    hit, total = map(int, value.split("/"))
+    return hit <= total
+
+
+def evidence_version(path: Path) -> list[int]:
+    stat = path.stat()
+    if not path.is_file() or not stat.st_size:
+        raise ValueError("supply a nonempty local verification file")
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def latest_outcomes(host: str) -> dict:
+    """One observation per artifact and model configuration. Never infer quality from completion."""
+    latest = {}
+    if host == "all" or not OUTCOMES.is_file():
+        return {}
+    with OUTCOMES.open(encoding="utf-8") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+                if (row["host"] != host or row.get("origin","native") != "native" or not valid_verdict(row["verdict"])
+                        or row.get("method") not in CHECK_METHODS or not row.get("sha256")):
+                    continue
+                key = tuple(row[k] for k in ("provider", "model", "focus", "effort", "evidence"))
+                if (all(isinstance(v, str) and v for v in key)
+                        and row.get("version") == evidence_version(Path(key[-1]))):
+                    latest.pop(key, None)
+                    latest[key] = (row["verdict"], row["method"], row["sha256"])
+            except (ValueError, KeyError, TypeError, OSError):
+                continue
+    return latest
+
+
+def load_outcomes(host: str) -> dict:
+    summary = {}
+    for (provider, model, focus, effort, _), (verdict, _, _) in latest_outcomes(host).items():
+        stats = summary.setdefault((provider, model), {}).setdefault(focus, {})
+        counts = stats.setdefault(effort, {"pass": 0, "miss": 0})
+        if verdict in ("pass", "miss"):
+            counts[verdict] += 1
+        else:
+            # Keep denominators separate across different tasks.
+            counts.setdefault("coverage", []).append(verdict)
+    return summary
+
+
+def outcome_row(data: dict, values: list[str]) -> dict:
+    provider, name, effort, focus, verdict, path = values
+    host = data["host_mode"]
+    if host not in ("t3", "orca") or focus not in FOCUS_METRICS or not valid_verdict(verdict):
+        raise ValueError("specify one host, a known focus and pass, miss or verified hits/total")
+    provider = ORCA_TO_T3_INSTANCE.get(provider, provider)
+    matches = [m for p in data["providers"] if p["instanceId"] == provider for m in p["models"]
+               if name in (m["name"], m["slug"]) and m.get(host + "_launchable") and not m["is_meta_router"]]
+    if len(matches) != 1:
+        raise ValueError("expected one named model on this host")
+    m = matches[0]
+    option = m.get(host + "_reasoning")
+    if effort not in (option["options"] if option else ["-"]):
+        raise ValueError("unsupported effort for this model")
+    artifact = Path(path).expanduser().resolve()
+    if not artifact.is_file() or artifact == OUTCOMES.resolve():
+        raise ValueError("supply a separate local verification artifact")
+    return dict(host=host, provider=provider, model=m["slug"], effort=effort, focus=focus,
+                verdict=verdict, evidence=str(artifact), version=evidence_version(artifact),
+                at=datetime.now(timezone.utc).isoformat())
+
+
+def record_outcomes(data: dict, batch: list[list[str]], method: str, receipts: list[dict]) -> int:
+    if method not in CHECK_METHODS:
+        raise ValueError("specify the independent verification method via --check-method")
+    latest = latest_outcomes(data["host_mode"])
+    pending = {}
+    digests = {}
+    if len(receipts) != len(batch):
+        raise ValueError("supply one --run-receipt per outcome, in the same order")
+    for i, values in enumerate(batch):
+        row = outcome_row(data, values)
+        run = receipts[i]
+        if (not isinstance(run, dict) or run.get("origin") != "native" or run.get("status") != "completed"
+                or not pipeline.valid_text(run.get("ref"))
+                or any(not pipeline.valid_text(run.get(k)) for k in ("host","provider","model","effort"))):
+            raise ValueError("a completed native execution receipt is required")
+        actual = outcome_row(data, [run["provider"], run["model"], run["effort"], *values[3:]])
+        if run["host"] != row["host"] or any(actual[k] != row[k] for k in ("provider","model","effort")):
+            raise ValueError("only completed native work on the actual host, provider, model and effort is attributable")
+        row.update(origin="native", run_ref=run["ref"])
+        path = Path(row["evidence"])
+        if path not in digests:
+            digest = hashlib.sha256()
+            with path.open("rb") as f:
+                for block in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(block)
+            if row["version"] != evidence_version(path):
+                raise ValueError("verification file changed during recording")
+            digests[path] = row["version"], digest.hexdigest()
+        version, fingerprint = digests[path]
+        if row["version"] != version:
+            raise ValueError("verification file changed between samples")
+        row.update(method=method, sha256=fingerprint)
+        key = tuple(row[k] for k in ("provider", "model", "focus", "effort", "evidence"))
+        if key in pending and pending[key]["verdict"] != row["verdict"]:
+            raise ValueError("conflicting verdicts for one sample")
+        pending[key] = row
+    rows = [r for k, r in pending.items() if latest.get(k) != (r["verdict"], method, r["sha256"])]
+    if not rows:
+        return 0
+    OUTCOMES.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    with os.fdopen(os.open(OUTCOMES, flags, 0o600), "a", encoding="utf-8") as f:
+        f.write("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+    return len(rows)
+
+
+def focus_evidence(model: dict[str, Any], focuses: list[str]) -> str:
+    profile = model.get("profile") or {}
+    scores = profile.get("benchmarks") or {}
+    other = scores.get("other") or {}
+    parts = boards.evidence(model, focuses)
+    for focus in dict.fromkeys(focuses):
+        outcomes = model.get("specialty_outcomes", {}).get(focus, {})
+        for effort, counts in outcomes.items():
+            if counts["pass"] or counts["miss"]:
+                parts.append(f"local-{focus}@{effort}(pass={counts['pass']},miss={counts['miss']})")
+            if counts.get("coverage"):
+                parts.append(f"local-{focus}@{effort}(coverage={','.join(counts['coverage'][-3:])})")
+    if set(focuses).intersection(("gui", "image", "audio", "video")):
+        parts.append("inputs=" + ",".join(profile.get("modalities") or ["?"]))
+    if "context" in focuses:
+        ctx = model.get("t3_context")
+        if ctx is not None:
+            if ctx.get("reported"):
+                parts.append(f"t3-last={ctx['reported']}@{ctx['observed_at'][:10]}")
+                if ctx.get("estimated_usable") and ctx["reported"] != ctx["estimated_usable"]:
+                    parts.append("verify-session")
+            for field, label in (("default", "default"), ("configured", "setting"),
+                                 ("native", "native"), ("cap", "cap"), ("estimated_usable", "usable~"),
+                                 ("estimated_compact", "compact~"), ("compact_buffer", "buffer"),
+                                 ("warning", "warning")):
+                if ctx.get(field) is not None:
+                    parts.append(f"{label}={ctx[field]}")
+            if not ctx.get("reported"):
+                parts.append("t3-window=?")
+        parts.append(f"public-window={profile.get('context_window') or '?'}")
+        caveat = model.get("runtime_caveats") or ""
+        if isinstance(caveat, str) and re.search(r"context.window|上下文窗口", caveat, re.I):
+            parts.append(f"note={caveat}")
+    keys = dict.fromkeys(key for f in focuses for key in FOCUS_METRICS[f])
+    for key in keys:
+        public = model.get("leaderboards", {})
+        if (key == "aa_intelligence_index" and "AA" in public) or (key == "terminal_bench_4_1" and "TB" in public):
+            continue
+        metric = scores.get(key)
+        if metric is None:
+            metric = other.get(key)
+        if isinstance(metric, dict):
+            if metric.get("score") is None:
+                continue
+            score = metric["score"]
+            tag = "/".join(str(metric.get(k) or "?") for k in ("harness", "effort"))
+            if metric.get("version"):
+                tag = f"v{metric['version']}/" + tag
+            parts.append(f"{key}={score}@{tag}")
+            curve = metric.get("effort_curve") or {}
+            points = [f"{e}={v['score']}" for e, v in curve.items()
+                      if isinstance(v, dict) and v.get("score") is not None]
+            if points:
+                parts.append("curve(" + ",".join(points) + ")")
+        elif isinstance(metric, (int, float)):
+            parts.append(f"{key}={metric}@?/?")
+        elif metric:
+            parts.append(f"note[{key}]={metric}")
+    note = profile.get("cost_speed_notes")
+    if note:
+        topics = {"language": r"fluency|language|chinese|translation|writing|中文|翻译",
+                  "data": r"analytics|data analysis|数据分析",
+                  "extraction": r"extract|classification|batch|抽取|分类"}
+        if any(f in topics and re.search(topics[f], note, re.I) for f in focuses):
+            parts.append(f"note={note}")
+    if "gui" in focuses and not any(p.startswith("osworld=") for p in parts):
+        parts.append("osworld=?")
+    return " ".join(parts) or "no matching evidence"
+
+
+def summarize_benchmarks(entry: dict[str, Any] | None) -> str:
+    if not entry:
+        return "MISSING (live search needed)"
+    if entry.get("is_meta_router"):
+        return "meta-router (platform-managed)"
+    if entry.get("is_legacy"):
+        return "legacy"
+    b = entry.get("benchmarks") or {}
+    parts: list[str] = []
+
+    aa = b.get("aa_intelligence_index")
+    if isinstance(aa, dict) and aa.get("score") is not None:
+        prefix = "~" if aa.get("approx") else ""
+        parts.append(f"AA{aa.get('version') or '?'}:{prefix}{aa['score']}@{aa.get('effort') or '?'}")
+        curve = aa.get("effort_curve")
+        if isinstance(curve, dict):
+            cparts = [f"{k}={v['score']}" for k, v in curve.items() if isinstance(v, dict) and v.get("score") is not None]
+            if cparts:
+                parts.append(f"curve({','.join(cparts)})")
+
+    tb = b.get("terminal_bench_4_1")
+    if isinstance(tb, dict) and tb.get("score") is not None:
+        parts.append(f"TB4.1:{tb['score']}%")
+
+    sa = b.get("swe_atlas")
+    if isinstance(sa, dict) and sa.get("score") is not None:
+        parts.append(f"Atlas:{sa['score']}")
+
+    eci = b.get("epoch_eci")
+    if isinstance(eci, dict) and eci.get("score") is not None:
+        parts.append(f"ECI:{eci['score']}")
+
+    vals = b.get("vals_index")
+    if isinstance(vals, dict) and vals.get("score") is not None:
+        parts.append(f"Vals:{vals['score']}%")
+
+    agent = b.get("arena_agent")
+    if isinstance(agent, dict) and agent.get("score") is not None:
+        parts.append(f"Agent:{agent['score']}")
+
+    other = b.get("other") or {}
+    if not parts and isinstance(other, dict) and other:
+        for k, v in list(other.items())[:3]:
+            parts.append(f"{k}:{v}")
+    elif isinstance(other, dict):
+        for k in ("graphwalks_256k_1m_bfs_f1", "hle_diamond_max", "deepswe_v1_1", "swe_bench_multimodal"):
+            if k in other:
+                short_k = {
+                    "graphwalks_256k_1m_bfs_f1": "GraphWalks",
+                    "hle_diamond_max": "HLE-D",
+                    "deepswe_v1_1": "DeepSWE",
+                    "swe_bench_multimodal": "SWE-MM",
+                }[k]
+                parts.append(f"{short_k}:{other[k]}")
+
+    return " | ".join(parts) if parts else "no-public-scores"
+
+
+def empty_receipt() -> dict[str, Any]:
+    return {
+        "total": 0,
+        "completed": 0,
+        "failed": 0,
+        "running": 0,
+        "other": 0,
+        "quota_failures": 0,
+        "runtime_failures": 0,
+        "recent_errors": [],
+    }
+
+
+def merge_receipts(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any]:
+    out = empty_receipt()
+    for src in (a, b):
+        if not src:
+            continue
+        for k in ("total", "completed", "failed", "running", "other", "quota_failures", "runtime_failures"):
+            out[k] += int(src.get(k) or 0)
+        for e in src.get("recent_errors") or []:
+            if e not in out["recent_errors"] and len(out["recent_errors"]) < 3:
+                out["recent_errors"].append(e)
+    return out
+
+
+AUTH_TEST = "一次最小连通性测试。禁止调用任何工具、读写文件、联网或转派。仅直接回复一行纯文本 {}。"
+
+
+def login_echo(payload, instance, model):
+    """Only a native test with the exact requested reply can prove connectivity."""
+    reply = payload.get("result")
+    selection = payload.get("modelSelection")
+    if (payload.get("origin") != "app_owned" or not isinstance(reply, str)
+            or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,31}_READY_[0-9A-F]{4,32}", reply)
+            or payload.get("prompt") != "Act as the test sub-agent for this task.\n\n" + AUTH_TEST.format(reply)
+            or not isinstance(selection, dict) or selection.get("instanceId") != instance
+            or selection.get("model") != model):
+        return None
+    return selected_options(selection)
+
+
+def selected_options(selection):
+    # T3 can inherit unrelated flags (including booleans), or omit options
+    # for a fixed model. Do not expose those flags in the public brief.
+    options = selection.get("options", [])
+    if not isinstance(options, list):
+        return None
+    exact = {}
+    for opt in options:
+        if not isinstance(opt, dict) or not pipeline.valid_text(opt.get("id")):
+            return None
+        if opt["id"] in ("thought_level", "reasoningEffort", "reasoning_effort", "effort") or opt.get("role") == "reasoning":
+            if exact or not pipeline.valid_text(opt.get("value")):
+                return None
+            exact[opt["id"]] = opt["value"]
+    return exact
+
+
+def load_t3_receipts(days: int, now: datetime, *, health=None) -> dict[tuple[str, str], dict[str, Any]]:
+    stats: dict[tuple[str, str], dict[str, Any]] = defaultdict(empty_receipt)
+    if not T3_SQLITE.exists():
+        return stats
+
+    cutoff = now - timedelta(days=days)
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{T3_SQLITE}?mode=ro", uri=True, timeout=2.0)
+        cur = con.cursor()
+        rows = cur.execute(
+            """
+            SELECT s.provider_instance_id, s.status, s.started_at, s.child_thread_id,
+                   s.payload_json, t.payload_json
+            FROM orchestration_v2_projection_subagents s
+            LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = s.child_thread_id
+            ORDER BY s.started_at DESC
+            """
+        ).fetchall()
+
+        error_rows = cur.execute(
+            """
+            SELECT thread_id, payload_json, updated_at
+            FROM orchestration_v2_projection_turn_items
+            WHERE type = 'error'
+            ORDER BY updated_at DESC
+            """
+        ).fetchall()
+    except Exception:
+        return stats
+    finally:
+        if con is not None:
+            con.close()
+
+    if health is not None:
+        health["readable"] = True
+    errors_by_thread: dict[str, list[tuple[dict[str, Any], datetime | None]]] = defaultdict(list)
+    for tid, pjson, updated in error_rows:
+        if not tid or not pjson:
+            continue
+        try:
+            payload = json.loads(pjson)
+        except Exception:
+            continue
+        if isinstance(payload, dict):
+            errors_by_thread[tid].append((payload, parse_iso(updated)))
+
+    faults = {}
+    echoes = defaultdict(list)
+    for inst_id, status, started_at, child_tid, sp_json, tp_json in rows:
+        dt = parse_iso(started_at)
+        if dt and dt < cutoff:
+            continue
+        sp = json.loads(sp_json) if sp_json else {}
+        tp = json.loads(tp_json) if tp_json else {}
+        # Pre-start failures can have a selection but no child thread.
+        requested = sp.get("modelSelection")
+        requested = requested if isinstance(requested, dict) else {}
+        ms = tp.get("modelSelection") if isinstance(tp, dict) else None
+        ms = ms if isinstance(ms, dict) else {}
+        model_slug = sp.get("model") or requested.get("model") or ms.get("model") or "unknown"
+        inst = inst_id or sp.get("providerInstanceId") or requested.get("instanceId") or ms.get("instanceId") or "unknown"
+
+        key = (inst, model_slug)
+        rec = stats[key]
+        rec["total"] += 1
+        st = (status or "").lower()
+        opts = selected_options(requested)
+        if (opts and dt and dt <= now and sp.get("origin") in ("app_owned","provider_native")
+                and sp.get("providerInstanceId",inst) == inst
+                and requested.get("instanceId") == inst and requested.get("model") == model_slug
+                and ms.get("instanceId", inst) == inst and ms.get("model", model_slug) == model_slug
+                and ("options" not in ms or selected_options(ms) == opts)
+                and not str(sp.get("prompt","")).startswith("Act as the test sub-agent for this task.")):
+            option, effort = next(iter(opts.items()))
+            end = parse_iso(sp.get("completedAt"))
+            items.sample(rec, option, effort, st, dt, end if end and end <= now else None)
+        if st == "completed":
+            rec["completed"] += 1
+            options = login_echo(sp, inst, model_slug)
+            if options is not None:
+                end = parse_iso(sp.get("completedAt"))
+                if dt and end and dt <= end <= now and child_tid not in errors_by_thread:
+                    echoes[key].append((dt, end, options))
+        elif st == "failed":
+            rec["failed"] += 1
+            errs = errors_by_thread.get(child_tid or "", [])
+            is_quota = False
+            reason = None
+            if errs:
+                first = errs[0][0]
+                failure = first.get("failure")
+                reason = summarize_error_msg(failure, first.get("title"))
+                for error, at in errs:
+                    message = summarize_error_msg(error.get("failure"), error.get("title"))
+                    if re.search(r"sign[ -]?in|login required|authentication failed|saved login|unauthenticated", message, re.I):
+                        # A late error from an overlapping run must invalidate an earlier test.
+                        failed_at = max(dt or now, at or now, parse_iso(sp.get("completedAt")) or at or now)
+                        if key not in faults or failed_at > faults[key]:
+                            faults[key] = failed_at
+                            rec["auth_failure"] = hashlib.sha256(f"{child_tid}:{started_at}".encode()).hexdigest()
+                        break
+                if reason == "usage_limit":
+                    is_quota = True
+            if is_quota:
+                rec["quota_failures"] += 1
+            else:
+                rec["runtime_failures"] += 1
+            if reason and len(rec["recent_errors"]) < 3:
+                rec["recent_errors"].append(reason if reason in {"504 Gateway Time-out","423 instance draining","usage_limit","stream_interruption","tool call interrupted by max_tokens"} else "provider_error")
+        elif st in ("running", "working", "queued", "pending"):
+            rec["running"] += 1
+        else:
+            rec["other"] += 1
+
+    for key, failed_at in faults.items():
+        stats[key]["auth_failed_at"] = failed_at.isoformat()
+        for started, end, options in echoes[key]:
+            if started > failed_at:
+                verified = stats[key].setdefault("auth_verified_options", [])
+                if options not in verified:
+                    verified.append(options)
+                if now - end <= timedelta(hours=1):
+                    recent = stats[key].setdefault("recent_auth_options", [])
+                    if options not in recent:
+                        recent.append(options)
+    return stats
+
+
+def load_orca_receipts(days: int, now: datetime) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return (by_provider_model, by_provider_unpinned) from Orca orchestration.db."""
+    stats: dict[tuple[str, str], dict[str, Any]] = defaultdict(empty_receipt)
+    unpinned: dict[str, dict[str, Any]] = defaultdict(empty_receipt)
+    if not ORCA_SQLITE.exists():
+        return stats, unpinned
+
+    cutoff = now - timedelta(days=days)
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{ORCA_SQLITE}?mode=ro", uri=True, timeout=2.0)
+        cur = con.cursor()
+        rows = cur.execute(
+            """
+            SELECT dispatch_id, state, agent_terminal_handle, start_options, last_error, created_at
+            FROM worker_dispatches
+            ORDER BY created_at ASC
+            """
+        ).fetchall()
+    except Exception:
+        return stats, unpinned
+    finally:
+        if con is not None:
+            con.close()
+
+    # Map terminal handles to their initial explicit (provider_key, model) so reused dispatches resolve cleanly
+    handle_model: dict[str, tuple[str, str]] = {}
+    for _did, state, handle, so_json, last_err, created_at in rows:
+        so = json.loads(so_json) if so_json else {}
+        launch = so.get("launch") or {}
+        eff = launch.get("effective") or launch.get("requested") or {}
+        orca_agent = eff.get("agent") or so.get("agent")
+        model = eff.get("model")
+        prov_key = ORCA_TO_T3_INSTANCE.get(str(orca_agent or ""), str(orca_agent or "unknown"))
+
+        if handle and model:
+            handle_model[str(handle)] = (prov_key, str(model))
+        elif handle and not model and str(handle) in handle_model:
+            prov_key, model = handle_model[str(handle)]
+
+        dt = parse_iso(created_at)
+        if dt and dt < cutoff:
+            continue
+
+        rec = stats[(prov_key, str(model))] if model else unpinned[prov_key]
+        rec["total"] += 1
+        st = (state or "").lower()
+        effective = launch.get("effective") or {}
+        if (dt and dt <= now and effective.get("model") == model
+                and effective.get("agent") == orca_agent and pipeline.valid_text(effective.get("effort"))):
+            items.sample(rec, "effort", effective["effort"],
+                         {"succeeded":"completed","failed":"failed","abandoned":"failed"}.get(st),dt,None)
+        if st == "succeeded":
+            rec["completed"] += 1
+        elif st in ("failed", "abandoned"):
+            rec["failed"] += 1
+            reason = summarize_error_msg(None, last_err) if last_err else st
+            if reason == "usage_limit":
+                rec["quota_failures"] += 1
+            else:
+                rec["runtime_failures"] += 1
+            if reason and len(rec["recent_errors"]) < 3:
+                rec["recent_errors"].append(reason if reason in {"504 Gateway Time-out","423 instance draining","usage_limit","stream_interruption","tool call interrupted by max_tokens"} else "provider_error")
+        elif st in ("starting", "ready", "running"):
+            rec["running"] += 1
+        else:
+            rec["other"] += 1
+
+    return stats, unpinned
+
+
+def order_models(models: list[dict[str, Any]], prefs: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(prefs, dict):
+        return models
+    hidden = set(prefs.get("hiddenModels") or [])
+    order = list(prefs.get("modelOrder") or [])
+    rank = {slug: i for i, slug in enumerate(order)}
+    visible = [m for m in models if m.get("slug") not in hidden]
+    return sorted(visible, key=lambda m: (rank.get(m.get("slug"), 10**6), models.index(m)))
+
+
+def previous_t3_target(days: int, now: datetime) -> tuple[str, str] | None:
+    """Scope reuse checks to actual dispatches in this parent, not global usage."""
+    thread = os.environ.get("T3CODE_THREAD_ID")
+    if not thread or not T3_SQLITE.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{T3_SQLITE}?mode=ro", uri=True, timeout=2)
+        try:
+            return con.execute("""
+                SELECT provider_instance_id, COALESCE(json_extract(payload_json,'$.modelSelection.model'),
+                                                      json_extract(payload_json,'$.model'))
+                FROM orchestration_v2_projection_subagents
+                WHERE thread_id=? AND started_at>=?
+                ORDER BY started_at DESC, rowid DESC LIMIT 1
+            """, (thread, (now - timedelta(days=days)).isoformat())).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
+def collect_brief(days: int, provider_filter: str | None, host: str) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    settings = load_json(T3_SETTINGS) or {}
+    provider_instances = settings.get("providerInstances") or {}
+    prefs_map = settings.get("providerModelPreferences") or {}
+    bench_doc = load_json(BENCHMARK_CACHE)
+    snapshots = boards.snapshots(BENCHMARK_CACHE.parent, now)
+    bench_index, ttl_days, bench_updated_at = build_benchmark_index(bench_doc)
+    receipt_health = {}
+    t3_receipts = load_t3_receipts(days, now, health=receipt_health)
+    outcomes = load_outcomes(host)
+    observed = t3_windows(days, now) if host != "orca" else {}
+    local = local_windows(now) if host != "orca" else {}
+    orca_receipts, orca_unpinned = load_orca_receipts(days, now)
+
+    orca_cmd = resolve_orca_cmd()
+    orca_catalog = probe_orca_catalog(orca_cmd) if host in ("all", "orca") else {
+        "reachable": False,
+        "error": "skipped (--host t3)",
+        "agents": {},
+    }
+
+    # Build ordered canonical provider list
+    provider_keys: list[str] = []
+    if host in ("all", "t3"):
+        for inst_id, cfg in provider_instances.items():
+            if isinstance(cfg, dict) and cfg.get("enabled") is False:
+                continue
+            cache = load_json(T3_CACHES_DIR / f"{inst_id}.json")
+            if isinstance(cache, dict) and cache.get("enabled") is not False:
+                if inst_id not in provider_keys:
+                    provider_keys.append(inst_id)
+    if host in ("all", "orca") and orca_catalog.get("reachable"):
+        for aid in orca_catalog["agents"]:
+            pkey = ORCA_TO_T3_INSTANCE.get(aid, aid)
+            if pkey not in provider_keys:
+                provider_keys.append(pkey)
+
+    providers_out: list[dict[str, Any]] = []
+    for pkey in provider_keys:
+        orca_aid = T3_TO_ORCA_AGENT.get(pkey, pkey)
+        if provider_filter and provider_filter not in (pkey, orca_aid):
+            continue
+
+        t3_cfg = provider_instances.get(pkey) if isinstance(provider_instances, dict) else None
+        t3_cache = load_json(T3_CACHES_DIR / f"{pkey}.json")
+        t3_enabled = bool(
+            isinstance(t3_cache, dict)
+            and t3_cache.get("enabled") is not False
+            and not (isinstance(t3_cfg, dict) and t3_cfg.get("enabled") is False)
+        )
+        orca_ag = (orca_catalog.get("agents") or {}).get(orca_aid)
+
+        if host == "orca" and not orca_ag:
+            continue
+        if host == "t3" and not t3_enabled:
+            continue
+
+        cache_info = t3_cache if isinstance(t3_cache, dict) else {}
+        auth = cache_info.get("auth")
+        auth_checked = parse_iso(cache_info.get("checkedAt"))
+        auth_confirmed = bool(isinstance(auth, dict) and auth.get("status") == "authenticated"
+                              and cache_info.get("status") == "ready" and auth_checked
+                              and timedelta(0) <= now - auth_checked <= timedelta(hours=6))
+        limits = cache_info.get("usageLimits")
+        if not isinstance(limits, dict):
+            limits = {}
+        reset_credits = limits.get("resetCredits")
+        checked_at = limits.get("checkedAt", cache_info.get("checkedAt"))
+        checked_dt = parse_iso(checked_at)
+        windows = evaluate_windows(limits, now, checked_dt)
+        quota_age_str, quota_age_h = fmt_age(checked_dt, now)
+        quota_stale = bool(windows and (
+            checked_dt is None or checked_dt > now + timedelta(minutes=5) or quota_age_h is None or quota_age_h > QUOTA_STALE_HOURS
+        ))
+
+        driver = (
+            (t3_cache.get("driver") if isinstance(t3_cache, dict) else None)
+            or (t3_cfg.get("driver") if isinstance(t3_cfg, dict) else None)
+        )
+        shortlist_limit = None if driver in ("codex", "claudeAgent", "muse") else 8
+
+        # Build model catalog depending on host mode
+        orca_models_by_id: dict[str, dict[str, Any]] = {}
+        if orca_ag and orca_ag.get("models"):
+            for om in orca_ag["models"]:
+                if isinstance(om, dict) and om.get("id"):
+                    orca_models_by_id[str(om["id"])] = om
+
+        t3_models_ordered: list[dict[str, Any]] = []
+        t3_models_by_slug: dict[str, tuple[int, dict[str, Any]]] = {}
+        if t3_enabled and isinstance(t3_cache, dict):
+            t3_models_ordered = order_models(list(t3_cache.get("models") or []), prefs_map.get(pkey))
+            for idx, tm in enumerate(t3_models_ordered):
+                s = str(tm.get("slug") or "")
+                if s:
+                    t3_models_by_slug[s] = (idx, tm)
+
+        model_entries_raw: list[tuple[str, str, int | None, dict[str, Any] | None, dict[str, Any] | None]] = []
+        if host == "orca":
+            if orca_ag and orca_ag.get("supports_model_flag"):
+                for om in orca_ag.get("models") or []:
+                    mid = str(om.get("id") or "")
+                    mlabel = str(om.get("label") or mid)
+                    t3_pair = t3_models_by_slug.get(mid)
+                    model_entries_raw.append(
+                        (mid, mlabel, t3_pair[0] if t3_pair else None, t3_pair[1] if t3_pair else None, om)
+                    )
+        else:
+            seen_slugs: set[str] = set()
+            for idx, tm in enumerate(t3_models_ordered):
+                slug = str(tm.get("slug") or "")
+                name = str(tm.get("name") or slug)
+                seen_slugs.add(slug)
+                model_entries_raw.append((slug, name, idx, tm, orca_models_by_id.get(slug)))
+            if host == "all" and orca_ag and orca_ag.get("supports_model_flag"):
+                for om in orca_ag.get("models") or []:
+                    mid = str(om.get("id") or "")
+                    if mid and mid not in seen_slugs:
+                        model_entries_raw.append((mid, str(om.get("label") or mid), None, None, om))
+
+        models_out: list[dict[str, Any]] = []
+        for pos, (slug, name, t3_idx, tm, om) in enumerate(model_entries_raw):
+            by_slug, by_name = bench_index.get(slug.lower()), bench_index.get(name.lower())
+            matched = by_slug or by_name
+            if by_slug and by_name and by_slug[0] != by_name[0]:
+                matched = None
+            bench_key, bench_entry = matched if matched else (None, None)
+            public = {k: doc["models"][bench_key] for k, doc in snapshots.items()
+                      if bench_key in doc["models"]}
+            # Keep earlier snapshots on disk without mixing vintages in the brief.
+            summary_entry = bench_entry
+            if bench_entry and public:
+                metrics = dict(bench_entry.get("benchmarks") or {})
+                for source, key in (("AA","aa_intelligence_index"), ("TB","terminal_bench_4_1")):
+                    if source in public:
+                        metrics.pop(key, None)
+                summary_entry = dict(bench_entry, benchmarks=metrics)
+            summary = summarize_benchmarks(summary_entry)
+            if summary == "no-public-scores" and (public or (bench_entry or {}).get("references")):
+                summary = "see separate evidence"
+            freshness, age_days = classify_freshness(
+                bench_entry.get("fetched_at") if bench_entry else None, ttl_days, now
+            )
+            quota = model_quota_status(pkey, slug, windows, fresh=not quota_stale)
+            t3_reasoning = extract_t3_reasoning_option(tm) if tm else None
+            orca_reasoning = extract_orca_reasoning_option(om) if om else None
+            reasoning = orca_reasoning if host == "orca" or tm is None else t3_reasoning
+
+            t3_rec = t3_receipts.get((pkey, slug))
+            orca_rec = orca_receipts.get((pkey, slug))
+            merged_rec = merge_receipts(t3_rec, orca_rec)
+            in_default_cap = (
+                True
+                if (t3_idx is None or shortlist_limit is None)
+                else (t3_idx < shortlist_limit)
+            )
+            is_legacy = bool((tm or {}).get("isLegacy")) or bool((bench_entry or {}).get("is_legacy"))
+            if om and "legacy" in str(om.get("description") or "").lower():
+                is_legacy = True
+
+            models_out.append(
+                {
+                    "index": t3_idx if t3_idx is not None else pos,
+                    "slug": slug,
+                    "name": name,
+                    "family": (bench_entry or {}).get("family") or "unknown",
+                    "tier": (bench_entry or {}).get("tier"),
+                    "specialty_outcomes": outcomes.get((pkey, slug), {}),
+                    "cost_hint": (bench_entry or {}).get("cost_hint"),
+                    "is_default": bool((om or {}).get("isDefault") if host == "orca" else (tm or {}).get("isDefault")),
+                    "is_legacy": is_legacy,
+                    "is_meta_router": detect_meta_router(pkey, slug, name, bench_entry),
+                    "in_default_orchestrator_capabilities": in_default_cap,
+                    "orca_launchable": bool(om is not None),
+                    "t3_launchable": bool(tm is not None),
+                    "t3_context": {**local.get(pkey, {}).get(slug, {}), **observed.get((pkey, slug), {})}
+                                  if tm is not None and host != "orca" else None,
+                    "reasoning": reasoning,
+                    "t3_reasoning": t3_reasoning,
+                    "orca_reasoning": orca_reasoning,
+                    "quota": quota,
+                    "benchmark_key": bench_key,
+                    "references": (bench_entry or {}).get("references", []),
+                    "leaderboards": public,
+                    "benchmark_freshness": freshness,
+                    "benchmark_age_days": age_days,
+                    "benchmark_summary": summary,
+                    "profile": {k: (bench_entry or {}).get(k) for k in
+                                ("context_window", "modalities", "benchmarks", "cost_speed_notes")},
+                    "runtime_caveats": (bench_entry or {}).get("runtime_caveats"),
+                    "receipts": merged_rec,
+                    "receipts_by_host": {
+                        "t3": t3_rec or empty_receipt(),
+                        "orca": orca_rec or empty_receipt(),
+                    },
+                }
+            )
+
+        display_name = (
+            (orca_ag.get("name") if orca_ag else None)
+            or (t3_cache.get("displayName") if isinstance(t3_cache, dict) else None)
+            or pkey
+        )
+        providers_out.append(
+            {
+                "instanceId": pkey,
+                "auth_confirmed": auth_confirmed,
+                "auth_status": auth.get("status") if isinstance(auth, dict) else None,
+                "auth_checked_at": auth_checked.isoformat() if auth_checked else None,
+                "orcaAgentId": orca_aid if orca_ag else None,
+                "displayName": display_name,
+                "driver": driver,
+                "status": (t3_cache.get("status") if isinstance(t3_cache, dict) else None) or ("installed" if orca_ag else "unknown"),
+                "version": t3_cache.get("version") if isinstance(t3_cache, dict) else None,
+                "t3Enabled": t3_enabled,
+                "orcaInstalled": bool(orca_ag),
+                "orcaSupportsModelFlag": bool(orca_ag and orca_ag.get("supports_model_flag")),
+                "orcaNote": (orca_ag.get("error") if orca_ag else None),
+                "quotaCheckedAt": checked_at,
+                "quotaAge": quota_age_str,
+                "quotaStale": quota_stale,
+                "usageWindows": windows,
+                "resetCredits": reset_credits,
+                "orcaUnpinnedReceipts": orca_unpinned.get(pkey) or empty_receipt(),
+                "modelCount": len(models_out),
+                "models": models_out,
+            }
+        )
+
+    return {
+        "generated_at": now.astimezone(LOCAL_TZ).isoformat(),
+        "host_mode": host,
+        "previous_t3_target": previous_t3_target(days, now) if host == "t3" else None,
+        "receipt_window_days": days,
+        "t3_receipts_readable": receipt_health.get("readable", False),
+        "orca_runtime": {
+            "reachable": bool(orca_catalog.get("reachable")),
+            "error": orca_catalog.get("error"),
+            "cli": Path(orca_cmd).name if orca_cmd else None,
+        },
+        "benchmark_cache": {
+            "leaderboards": {key: {k: doc[k] for k in ("source", "version", "fetched_at")}
+                             for key, doc in snapshots.items()},
+            "path": BENCHMARK_CACHE.name,
+            "exists": BENCHMARK_CACHE.exists(),
+            "updated_at": bench_updated_at,
+            "ttl_days": ttl_days,
+        },
+        "providers": providers_out,
+    }
+
+
+def format_receipts_line(rec: dict[str, Any], by_host: dict[str, dict[str, Any]]) -> str:
+    if rec["total"] <= 0:
+        return "0 runs"
+    t3_r = by_host["t3"]
+    or_r = by_host["orca"]
+    parts = []
+    if t3_r["total"] > 0:
+        parts.append(f"t3={t3_r['completed']}/{t3_r['total']}")
+    if or_r["total"] > 0:
+        parts.append(f"orca={or_r['completed']}/{or_r['total']}")
+    host_breakdown = f" [{'+'.join(parts)}]" if len(parts) > 1 or (or_r["total"] > 0) else ""
+    err_note = f" errs={','.join(rec['recent_errors'])}" if rec["recent_errors"] else ""
+    return (
+        f"{rec['completed']}/{rec['total']} ok{host_breakdown} "
+        f"(rt_fail={rec['runtime_failures']}, q_fail={rec['quota_failures']}{err_note})"
+    )
+
+
+def render_text(data: dict[str, Any], include_all: bool, focuses: list[str] | None = None) -> str:
+    lines: list[str] = []
+    bc = data["benchmark_cache"]
+    orca_rt = data["orca_runtime"]
+    orca_tag = "ok" if orca_rt["reachable"] else (orca_rt["error"] or "offline")
+    lines.append(
+        f"Agent Model Brief | host={data['host_mode']} | generated={data['generated_at']} | "
+        f"receipts={data['receipt_window_days']}d (t3+orca) | bench_cache={bc['updated_at'] or 'MISSING'} (ttl={bc['ttl_days']}d) | orca={orca_tag}"
+    )
+
+    lines.extend(boards.legend(data))
+    lines.extend(quota_guidance(data))
+    tier_buckets: dict[str, list[str]] = {"economy": [], "workhorse": [], "frontier": []}
+    for p in data["providers"]:
+        prov_short = p["orcaAgentId"] or T3_TO_ORCA_AGENT.get(p["instanceId"], p["instanceId"])
+        for m in p["models"]:
+            if m["is_legacy"] or m["is_meta_router"] or m["quota"]["selectionWeight"] <= 0:
+                continue
+            tier = m.get("tier")
+            if tier in tier_buckets:
+                label = f"{prov_short}:{m['name']}"
+                tier_buckets[tier].append(label)
+    if any(tier_buckets.values()):
+        lines.append("Tier Quick-Map (alphabetical inventory, NOT a preference order):")
+        tier_notes = {
+            "economy": "bounded work when validated; script deterministic tasks directly",
+            "workhorse": "routine and specialist work by task fit",
+            "frontier": "required for core decisions; also compare for specialist work",
+        }
+        for tname in ("economy", "workhorse", "frontier"):
+            items = sorted(tier_buckets[tname], key=str.casefold)
+            if items:
+                lines.append(f"  {tname:9s} ({tier_notes[tname]}): {', '.join(items)}")
+        lines.append("Compare quality per model and effort before quota. Review roles do not set effort. "
+                     "Reserve max for decision-changing ambiguity or failed reasoning.")
+        if data["host_mode"] != "orca":
+            lines.append("T3: start from --flow FACTS. Bounded evidence/code checks use --routine 2 --focus TOPIC. Reserve --core DECISION "
+                         "for substantive judgments. Reviews use --review-of FAMILY. "
+                         "Compare via --against PROVIDER MODEL EFFORT and --model-reason, or --no-peer REASON. "
+                         "For xhigh/max/ultra/persistent also give --effort-reason.")
+
+    for p in data["providers"]:
+        lines.append("")
+        win_parts = []
+        for w in p["usageWindows"]:
+            pct = f"{w['usedPercent']:.0f}%" if w["usedPercent"] is not None else "?"
+            rst = f" rst {w['resetsLocal']}" if w["resetsLocal"] != "-" else ""
+            win_parts.append(f"{w['id']}={pct} [{w['state']}{rst}]")
+        if win_parts:
+            stale_mark = " STALE_SNAPSHOT" if p["quotaStale"] else ""
+            win_str = "; ".join(win_parts) + f" (age={p['quotaAge']}{stale_mark})"
+        else:
+            win_str = "quota=unreported"
+        rc = p.get("resetCredits")
+        if isinstance(rc, dict) and rc.get("availableCount"):
+            win_str += f" | resetCredits={rc['availableCount']}"
+
+        host_tags = []
+        if p["t3Enabled"]:
+            host_tags.append(f"T3:{p['instanceId']}")
+        if p["orcaInstalled"]:
+            if p["orcaSupportsModelFlag"]:
+                host_tags.append(f"Orca:--agent {p['orcaAgentId']} --model --effort")
+            else:
+                host_tags.append(f"Orca:--agent {p['orcaAgentId']} (no --model; uses CLI default)")
+        tag_str = " | ".join(host_tags)
+        ver_part = f"v{p['version']}, " if p["version"] else ""
+        lines.append(f"== {p['displayName']} ({ver_part}{tag_str}, models={p['modelCount']}) ==")
+        lines.append(f"   Quota: {win_str}")
+        unp = p.get("orcaUnpinnedReceipts") or empty_receipt()
+        if unp["total"] > 0:
+            lines.append(
+                f"   Orca unpinned-model runs ({data['receipt_window_days']}d): "
+                f"{unp['completed']}/{unp['total']} ok (rt_fail={unp['runtime_failures']})"
+            )
+        if p["orcaInstalled"] and not p["orcaSupportsModelFlag"] and p["modelCount"] == 0:
+            lines.append(f"   Note: {p['orcaNote'] or 'Orca launches this agent with its own configured default model.'}")
+            continue
+
+        hidden_aux = []
+        for m in p["models"]:
+            is_aux = m["is_legacy"] or m["is_meta_router"]
+            if is_aux and not include_all:
+                hidden_aux.append(f"{m['name']}({'meta' if m['is_meta_router'] else 'legacy'})")
+                continue
+
+            ropt = m["reasoning"]
+            if ropt:
+                rstr = f"{ropt['id']}=[{','.join(ropt['options'])}]"
+            else:
+                rstr = "reasoning=not configurable"
+
+            rec_str = format_receipts_line(m["receipts"], m["receipts_by_host"])
+            flags = []
+            if data["host_mode"] == "all":
+                if m["t3_launchable"] and not m["orca_launchable"]:
+                    flags.append("t3-only")
+                elif m["orca_launchable"] and not m["t3_launchable"]:
+                    flags.append("orca-only")
+            flag_str = f" [{', '.join(flags)}]" if flags else ""
+            slug_part = f" ({m['slug']})" if m["slug"] != m["name"] else ""
+            quota = m["quota"]
+            remaining = quota["remainingPercent"]
+            headroom = f"{remaining:g}%" if remaining is not None else "unknown"
+            tier_part = f" | tier={m['tier']}" if m.get("tier") else ""
+            cost_part = f" | cost={m['cost_hint']}" if m.get("cost_hint") else ""
+            lines.append(f"  - [{quota['state']}] {m['name']}{slug_part} | fam={m['family']}{tier_part}{flag_str} | "
+                         f"{rstr} | remaining={headroom} weight={quota['selectionWeight']:g}")
+            lines.append(
+                f"      bench[{m['benchmark_freshness']}]: {m['benchmark_summary']}{cost_part} | local: {rec_str}"
+            )
+            if focuses:
+                lines.append("      cached evidence (@harness/effort): " + focus_evidence(m, focuses))
+            elif m.get("leaderboards") or m.get("references"):
+                overview = boards.evidence(m, ["reasoning", "terminal"])
+                if overview:
+                    lines.append("      " + " ".join(overview))
+            if m["runtime_caveats"] and (
+                m["receipts"]["runtime_failures"] > 0
+                or m["quota"]["state"] in ("EXHAUSTED", "TIGHT")
+                or "504" in m["runtime_caveats"]
+                or "max_tokens" in m["runtime_caveats"]
+            ):
+                lines.append(f"      caveat: {m['runtime_caveats']}")
+
+        if hidden_aux:
+            lines.append(f"   (Auxiliary hidden; pass --all to expand: {', '.join(hidden_aux)})")
+
+    return "\n".join(lines)
+
+
+ELEVATED = ("high", "xhigh", "max", "ultra", "persistent")
+HIGH_RISKS = ("capability", "conflict", "coupled", "counterexample", "prior-miss", "explicit")
+
+
+def routine_efforts(model: dict[str, Any], level: int, host: str = "t3", *, specialist: bool = False) -> list[str]:
+    """Return only explicitly selectable routine efforts. Fixed defaults need full review."""
+    if model["is_legacy"] or model["is_meta_router"]:
+        return []
+    tiers = ("economy",) if level == 1 else ("economy", "workhorse")
+    if model.get("tier") not in tiers and not (level == 2 and specialist):
+        return []
+    option = model.get(f"{host}_reasoning", model.get("reasoning"))
+    if not option:
+        return ["-"]
+    supported = option.get("options", [])
+    allowed = ("none", "low") if level == 1 else ("low", "medium")
+    if level == 2 and (specialist or "medium" not in supported):
+        allowed += ELEVATED if specialist else ("high",)
+    return [effort for effort in allowed if effort in supported]
+
+
+def render_core(data: dict[str, Any], focuses: list[str] | None = None) -> str:
+    """Include all eligible families, even when quota reporting is inconclusive."""
+    lines = ["Core decisions only: --core " + "|".join(CORE_DECISIONS)
+             + ". For bounded verification, implementation or evidence use --routine 2 --focus TOPIC.",
+             "Use --against PROVIDER MODEL EFFORT --model-reason TEXT or --no-peer REASON. Reviews: --review-of FAMILY."]
+    lines.extend(boards.legend(data))
+    lines.extend(quota_guidance(data, core=True))
+    header_size = len(lines)
+    previous = data.get("previous_t3_target")
+    for p in data["providers"]:
+        for m in p["models"]:
+            if (not m["t3_launchable"] or m["tier"] != "frontier" or m["is_meta_router"] or m.get("is_legacy")
+                    or m["quota"]["selectionWeight"] <= 0):
+                continue
+            key = (p["instanceId"], m["slug"])
+            flags = " previous" if previous and tuple(previous) == key else ""
+            efforts = "/".join((m["t3_reasoning"] or {}).get("options", [])) or "fixed(-):verify"
+            lines.append(f"{key[0]} {key[1]} | family={m.get('family','unknown')} | {efforts} | "
+                         f"{m['quota']['state']} {m['benchmark_freshness']}{flags}")
+            lines.append("  " + focus_evidence(m, focuses or ["reasoning"]))
+    if len(lines) == header_size:
+        lines.append("No eligible named frontier models. Check tier evidence, availability and quota.")
+    return "\n".join(lines)
+
+
+def render_routine(data: dict[str, Any], level: int, focuses: list[str] | None = None) -> str:
+    host = data["host_mode"]
+    lines = [f"{host} Tier {level} | {data['generated_at']} | model tier efforts quota/weight bench "
+             f"local{data['receipt_window_days']}d:done/total,runtime_fail,quota_fail | cached cost hint"]
+    lines.append("Quality first: compare model + effort against the same acceptance criteria. "
+                 "Effort names are model-specific. Missing evidence is unknown. Use quota only to break quality ties.")
+    if focuses:
+        lines.append("Unranked evidence: " + ",".join(focuses) + " (@harness/effort; verify tools separately)")
+    if level == 2:
+        lines.append("Compare the strongest feasible peer at its own effort. No mandatory trial or medium baseline.")
+        if host == "t3":
+            lines.append("Conditional efforts: --focus + --high-risk " + "|".join(HIGH_RISKS) +
+                         " + --effort-reason 'specific capability gap | verification' (explicit: cite requested effort).")
+    lines.extend(boards.legend(data))
+    lines.extend(quota_guidance(data))
+    families = set()
+    found = False
+    for provider in data["providers"]:
+        key = provider["instanceId"] if host == "t3" else provider["orcaAgentId"]
+        rows = []
+        for m in provider["models"]:
+            opts = routine_efforts(m, level, host, specialist=bool(focuses))
+            q = m["quota"]
+            r = m.get("receipts_by_host", {}).get(host, m["receipts"])
+            if not opts or q["selectionWeight"] <= 0:
+                continue
+            if m.get("family") not in (None,"unknown") and not provider["quotaStale"]:
+                families.add(m["family"])
+            # T3 resolves display names to slugs in --candidate; Orca needs the native id.
+            label = m["name"] if host == "t3" else m["slug"]
+            effort = "fixed(-):verify" if opts == ["-"] else "/".join(opts)
+            conditional = [o for o in opts if o in ELEVATED]
+            if conditional:
+                effort = "/".join(o for o in opts if o not in ELEVATED) or "no baseline"
+                effort += (" [no-med]" if "medium" not in opts else "") + f" [conditional:{'/'.join(conditional)}]"
+            rows.append(f"  {label} {m.get('tier') or 'unknown'} {effort} {q['state']}/{q['selectionWeight']:g} "
+                        f"{m['benchmark_freshness']} {r['completed']}/{r['total']},"
+                        f"{r['runtime_failures']},{r['quota_failures']} | family={m.get('family','unknown')} | {m.get('cost_hint') or '?'}")
+            if focuses:
+                missing = []
+                for focus in dict.fromkeys(focuses):
+                    records = m.get("specialty_outcomes", {}).get(focus, {})
+                    unknown = [o for o in opts if o not in records]
+                    if unknown:
+                        missing.append(f"{focus}@{'/'.join(unknown)}")
+                if missing:
+                    rows[-1] += " | local quality unverified: " + ",".join(missing)
+                rows[-1] += " | " + focus_evidence(m, focuses)
+        if rows:
+            found = True
+            stale = " STALE_SNAPSHOT" if provider["quotaStale"] else ""
+            lines.append(f"{key} quota age={provider['quotaAge']}{stale}")
+            lines.extend(rows)
+    if not found:
+        lines.append("No routine candidates. Check full brief and host availability.")
+    elif level == 2 and focuses and len(families)>1:
+        lines.append("Compare task evidence across families (unranked): " + ", ".join(sorted(families))
+                     + ". Reassess effort from the remaining risks, not the parent setting.")
+    return "\n".join(lines)
+
+
+def resolve_candidate(data, provider, model, *, exact=False):
+    # Item IDs already separate the provider and slug. A slash inside the slug is literal.
+    instance = provider if exact else ORCA_TO_T3_INSTANCE.get(provider, provider)
+    if not exact:
+        model = pipeline.model_slug(model,instance)
+    matches = [m for p in data["providers"] if p["instanceId"] == instance
+               for m in p["models"] if m["t3_launchable"]
+               and (model == m["slug"] or (not exact and model == m["name"]))]
+    if len(matches) != 1:
+        raise ValueError(f"{provider}/{model}: expected one enabled T3 catalog entry, found {len(matches)}")
+    return instance, matches[0]
+
+
+def validate_routine_high(entries, effort, focuses, basis, reason, against, no_peer, comparison):
+    """Require a reason for the current pair, without prescribing a peer's effort."""
+    gap = any("medium" not in entry["t3_reasoning"]["options"] for _, entry in entries)
+    label = "Tier 2 low/high gap" if gap else "Tier 2 " + effort
+    reason = (reason or "").strip()
+    if basis == "explicit":
+        requested = rf"(?a:\b{effort}\b)" + ("|高档|高推理" if effort == "high" else "")
+        if not re.search(r"(?:用户(?:明确)?(?:指定|要求)|\buser (?:explicitly )?(?:requested|specified))"
+                         + r".*?(?:" + requested + ")", reason, re.I):
+            raise ValueError(f"cite the user's explicit {effort} request in --effort-reason")
+        return
+    risk, _, check = reason.casefold().partition("|")
+    risk, check = risk.strip(), check.strip()
+    detail = re.sub(r"(?a:\b(?:low|medium|high|xhigh|max|ultra|persistent)\b)|[低中高]档", "", risk).strip()
+    if (not focuses or basis not in HIGH_RISKS
+            or risk in {"no medium", "no medium tier", "无中档", "没有中档", "缺少medium"}
+            or detail in {"risk", "miss", "有风险", "可能漏判", "不够", "不足"} or check in {"check", "verify"}
+            or len(re.findall(r"[^\W_]", detail)) < 4 or len(re.findall(r"[^\W_]", check)) < 3
+            or check in (risk, detail) or "|" in check):
+        raise ValueError(f"{label}: supply --focus, --high-risk and --effort-reason "
+                         "'specific capability gap or risk | how to verify'")
+    if not no_peer and (gap or basis == "capability" or effort != "high"):
+        if not against or len(re.findall(r"[^\W_]", comparison or "")) < 6:
+            raise ValueError("compare the best feasible --against at its actual effort with --model-reason "
+                             "or explain --no-peer")
+
+
+def recorded_miss(model, effort, focuses):
+    outcomes = model.get("specialty_outcomes", {})
+    for focus in focuses or outcomes:
+        counts = outcomes.get(focus, {}).get(effort, {})
+        coverage = (v.split("/") for v in counts.get("coverage", []))
+        if counts.get("miss") or any(int(hit) < int(total) for hit, total in coverage):
+            return focus
+    return None
+
+
+def validate_equivalence(entries, effort, focuses, reason):
+    """Quota is a tie-breaker only after a shared acceptance check."""
+    criterion, _, evidence = (reason or "").partition("|")
+    if (not criterion.strip() or not evidence.strip() or criterion.strip() == evidence.strip()
+            or any(len(re.findall(r"[^\W_]", s)) < 4 for s in (criterion, evidence))):
+        raise ValueError("--equivalent needs --model-reason 'common criterion | comparable validation evidence'")
+    for _, model in entries:
+        if model["quota"]["selectionWeight"] <= 0:
+            continue
+        miss = recorded_miss(model, effort, focuses)
+        if miss:
+            raise ValueError(f"{model['name']}@{effort} has a {miss} miss; compare by task fit using --against")
+
+
+def select_t3_target(
+    data: dict[str, Any],
+    candidates: list[list[str]],
+    allow_meta: bool = False,
+    routine: int | None = None,
+    equivalent: bool = False,
+    core: str | None = None,
+    focuses: list[str] | None = None,
+    effort_reason: str | None = None,
+    review_of: str | None = None,
+    against: list[str] | None = None,
+    model_reason: str | None = None,
+    no_peer: str | None = None,
+    high_risk: str | None = None,
+    joint: bool = False,
+    auto_selected: bool = False,
+    saved_choice: bool = False,
+) -> dict[str, Any]:
+    """Validate a selection. Only explicitly equivalent routine pairs may compete on quota."""
+    if core and routine is not None:
+        raise ValueError("--core and --routine are mutually exclusive")
+    if core and core not in CORE_DECISIONS:
+        raise ValueError("name the decision with --core " + "|".join(CORE_DECISIONS)
+                         + ". Use --routine 2 --focus TOPIC for bounded work, including reviews")
+    if focuses and ((routine != 2 and not joint) or any(k not in FOCUS_METRICS for k in focuses)):
+        raise ValueError("candidate --focus needs --routine 2 and a known specialty")
+    if review_of is not None:
+        families = {m.get("family") for p in data["providers"] for m in p["models"]}
+        if review_of != "unknown" and review_of not in families:
+            raise ValueError("--review-of expects the author's catalog family or unknown")
+    if no_peer is not None and (against or model_reason is not None or
+                                len(set(re.findall(r"[^\W_]", no_peer.casefold()))) < 3):
+        raise ValueError("use --no-peer with a concrete constraint instead of a comparison")
+    if len(candidates) != 1 and (review_of or against or no_peer or (model_reason is not None and not equivalent)):
+        raise ValueError("compare one selected --candidate with --against, without quota competition")
+    eligible = []
+    tiers_seen: list[str] = []
+    resolved = []
+    choices = candidates + [against] if against else candidates
+    for provider, model, effort in choices:
+        instance, entry = resolve_candidate(data, provider, model, exact=joint or saved_choice)
+        if allow_meta and not core and not entry.get("is_meta_router"):
+            raise ValueError("--allow-meta cannot bypass normal candidate validation")
+        if joint and (entry["slug"] != model or instance != provider or entry.get("is_legacy")):
+            raise ValueError("item identity changed; regenerate --items")
+        if not joint and routine is not None and (effort == "-" or effort not in routine_efforts(entry, routine, specialist=bool(focuses))):
+            raise ValueError(f"{model}/{effort}: outside Tier {routine} routine choices")
+        if not joint and routine == 2 and entry.get("tier") not in ("economy", "workhorse") and equivalent:
+            raise ValueError("specialty exceptions cannot compete on quota")
+        if entry.get("is_meta_router") and not allow_meta:
+            raise ValueError(f"{provider}/{model}: meta-router tier disallowed by default; pick a concrete model or pass --allow-meta")
+        if not core and entry.get("is_meta_router") and (not no_peer or not any(
+                tag in entry["name"].lower() for tag in ("机密", "confidential"))):
+            raise ValueError("only an explicitly requested confidential route can use --allow-meta with --no-peer")
+        if entry.get("is_legacy") and (core or not no_peer):
+            raise ValueError("legacy model: use a current candidate, or --no-peer for an explicit non-core requirement")
+        tier = entry.get("tier") or "unknown"
+        if core and tier == "unknown":
+            raise ValueError(f"{model}: missing tier evidence, verify before considering for core work")
+        if core and (tier != "frontier" or entry.get("is_meta_router")):
+            raise ValueError(f"{model}: --core requires a named frontier model")
+        reasoning = entry["t3_reasoning"]
+        options = {}
+        if reasoning:
+            if effort not in reasoning["options"]:
+                raise ValueError(f"{model}: choose one of {', '.join(reasoning['options'])}")
+            options[reasoning["id"]] = effort
+        elif effort != "-":
+            raise ValueError(f"{model}: no configurable reasoning option; use '-'")
+        weight = entry["quota"]["selectionWeight"]
+        resolved.append((instance, entry))
+        if against and len(resolved) == 2:
+            if weight <= 0 or entry.get("is_meta_router"):
+                raise ValueError("--against requires an available named alternative")
+            # Evidence only. A comparison must never replace the chosen target.
+            continue
+        if tier not in tiers_seen:
+            tiers_seen.append(tier)
+        if weight > 0:
+            eligible.append((weight, {"providerInstanceId": instance, "model": entry["slug"], "options": options}))
+    if len(tiers_seen) > 1:
+        raise ValueError("mixed candidate tiers; choose one by task evidence before validation")
+    if not eligible:
+        raise ValueError("All supplied candidates are quota-exhausted")
+    if len(candidates) > 1:
+        if not equivalent or routine is None or len({c[2] for c in candidates}) != 1:
+            raise ValueError("select one by task fit; --equivalent requires --routine and the same effort")
+        if all(m["quota"].get("pressure") == "conserve" for _, m in resolved if m["quota"]["selectionWeight"] > 0):
+            raise ValueError("all equivalent candidates under quota pressure: include another pool or select one with --no-peer")
+        best = max(weight for weight, _ in eligible)
+        if sum(weight == best for weight, _ in eligible) > 1:
+            raise ValueError("quota tie: choose one by task evidence and cost, not list order")
+    effort = candidates[0][2]
+    if not joint and routine == 2 and effort in ELEVATED:
+        validate_routine_high(resolved[:len(candidates)], effort, focuses, high_risk, effort_reason,
+                              against, no_peer, model_reason)
+    elif high_risk is not None:
+        raise ValueError("--high-risk applies only to a selected conditional Tier 2 effort")
+    if len(candidates) > 1:
+        validate_equivalence(resolved, effort, focuses, model_reason)
+    if not joint and any(c[2] in {"xhigh", "max", "ultra", "persistent"} for c in candidates) and not (effort_reason or "").strip():
+        raise ValueError("add --effort-reason with the specific risk a lower effort might miss "
+                         "or the user's explicit request")
+    if len(candidates) == 1:
+        provider, chosen = resolved[0]
+        previous = data.get("previous_t3_target")
+        repeat = previous and tuple(previous) == (provider, chosen["slug"])
+        exceptional = routine == 2 and chosen.get("tier") not in ("economy", "workhorse")
+        conserve = chosen["quota"].get("pressure") == "conserve"
+        miss = recorded_miss(chosen, effort, focuses) if routine and focuses else None
+        if (core or review_of or repeat or exceptional or conserve or miss or against or model_reason is not None) and not no_peer and not (joint and auto_selected):
+            if not against or not (model_reason or "").strip():
+                why = "quota pressure" if conserve else "repeated choice" if repeat else "model choice"
+                if miss:
+                    why = f"recorded {miss} miss at {effort}"
+                raise ValueError(f"{why}: use --against PROVIDER MODEL EFFORT --model-reason TEXT "
+                                 "or --no-peer REASON for a real constraint")
+            peer = resolved[1][1]
+            if conserve and quota_pool(provider, chosen["slug"]) == quota_pool(resolved[1][0], peer["slug"]):
+                raise ValueError("quota pressure: compare a different quota pool or explain --no-peer")
+            if conserve and peer["quota"].get("pressure") == "conserve":
+                raise ValueError("both pools under quota pressure: compare a healthier pool or explain --no-peer")
+            if not joint and (peer["slug"] == chosen["slug"] or peer["name"] == chosen["name"]):
+                raise ValueError("--against must be a different model, not an alias or another effort")
+            if (not joint and exceptional and peer.get("tier") not in ("economy", "workhorse")
+                    and not (chosen.get("tier") == peer.get("tier") == "frontier")):
+                raise ValueError("Unknown tier: compare a routine model or explain --no-peer")
+            family = chosen.get("family")
+            if review_of and (review_of in ("unknown", family) or family in (None, "unknown")):
+                if peer.get("family") in (None, "unknown", family, review_of):
+                    raise ValueError("same/unknown family: compare another known family or explain --no-peer")
+    return max(eligible, key=lambda item: item[0])[1]
+
+
+def guard_target(data, target, decision, state, sample_only):
+    """Return a one-item probe instruction separately from a dispatch target."""
+    provider = next(p for p in data["providers"] if p["instanceId"] == target["providerInstanceId"])
+    model = next(m for m in provider["models"] if m["slug"] == target["model"])
+    history = model.get("receipts_by_host", {}).get("t3", {})
+    fault = history.get("auth_failure")
+    checked = parse_iso(provider.get("auth_checked_at"))
+    failed = parse_iso(history.get("auth_failed_at"))
+    now = parse_iso(data.get("generated_at"))
+    # Some ready adapters explicitly report unknown even after a successful native test.
+    # Reuse only that exact route briefly. Never promote the provider to authenticated.
+    recent = (provider.get("auth_status") == "unknown" and provider.get("status") == "ready"
+              and now and checked and timedelta(0) <= now - checked <= timedelta(hours=6)
+              and target["options"] in history.get("recent_auth_options", []))
+    verified = (checked and failed and checked > failed and (provider.get("auth_confirmed") or recent)
+                and target["options"] in history.get("auth_verified_options", []))
+    if not sample_only and "probe-required" not in decision["facts"] and (not fault or verified):
+        return target
+    if not decision["scope"]:
+        raise ValueError("use --flow @FILE with a task and version for --sample-only")
+    stage = decision.get("stage", decision["action"])
+    key = ["t3", target, decision["scope"], stage, fault]
+    challenge = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+    binding = dict(challenge=challenge, scope=decision["scope"], stage=stage, model=target["model"])
+    if sample_only:
+        probe = dict(action="probe", limit=1, binding=binding, target=target)
+        if fault and not verified:
+            marker = "T3_AUTH_READY_" + secrets.token_hex(8).upper()
+            probe.update(auth_test_task=AUTH_TEST.format(marker), expected_reply=marker)
+        return probe
+    if not any(binding.items() <= p.items() for p in state.get("probes", [])):
+        raise ValueError("unverified route: use --flow @FILE --sample-only and validate one native result first")
+    return target
+
+
+def native_arguments(target):
+    if target["providerInstanceId"] != "codex" or len(target["options"]) != 1:
+        raise ValueError("--native requires a named Codex model with configurable reasoning")
+    effort = next(iter(target["options"].values()))
+    return dict(model=target["model"], reasoning_effort=effort, fork_turns="none")
+
+
+def item_tables(data, focuses, core):
+    def needs_probe(provider, slug, options):
+        try:
+            guard_target(data, dict(providerInstanceId=provider, model=slug, options=options),
+                         {"facts": [], "scope": None}, {}, False)
+        except ValueError:
+            return True
+        return False
+
+    return items.registry(data, focuses or list(FOCUS_METRICS), bool(core),
+                          needs_probe if data["host_mode"] == "t3" else None)
+
+
+def resolve_items(data, args):
+    """Validate the exact catalog keys before crossing the existing launch boundary."""
+    tables = item_tables(data, args.focus, args.core)
+    caps = tables["capability"]
+    keys = args.item + ([args.peer] if args.peer else [])
+    if len(set(keys)) != len(keys) or any(k not in caps for k in keys):
+        raise ValueError("duplicate or unavailable item for this role; check --items")
+    reason = args.no_peer or args.model_reason or ""
+    criterion, sep, proof = reason.partition("|")
+    if (not sep or criterion.strip() == proof.strip()
+            or any(len(re.findall(r"[^\W_]", part)) < 4 for part in (criterion, proof))):
+        raise ValueError("supply 'acceptance criterion | evidence for this item' via --model-reason or --no-peer")
+    if args.equivalent or len(args.item)>1:
+        if args.core or args.review_of or args.no_peer or args.peer or len(keys) < 2:
+            raise ValueError("automatic choice requires multiple routine items, without a peer or review")
+        selected = items.choose(tables, keys, args.equivalent)
+        pools = [tables["cost"][k]["pool"] for k in [selected,*keys]]
+        if (tables["pools"][pools[0]].get("pressure") == "conserve"
+                and not any(p != pools[0] and tables["pools"][p].get("pressure") != "conserve" for p in pools)):
+            raise ValueError("compare a less pressured pool or select one item with --no-peer")
+        args.candidate = [items.decode(selected, args.host)]
+    elif len(args.item) != 1 or not (args.peer or args.no_peer):
+        raise ValueError("compare one --item with --peer or explain --no-peer")
+    elif args.peer and caps[args.peer]["availability"] != "ready":
+        raise ValueError("peer unavailable; choose a feasible peer or explain --no-peer")
+
+
+def main() -> int:
+    if sys.argv[1:2] == ["flow"]:
+        import agent_state
+        return agent_state.main(sys.argv[2:])
+    invoked_as = Path(sys.argv[0]).name
+    default_host = "t3" if invoked_as == "t3-model-brief" else "all"
+
+    parser = argparse.ArgumentParser(
+        description="Shared model brief and validation. For local checkpoints and observations use: agent-model-brief flow --help."
+    )
+    parser.add_argument(
+        "--host",
+        choices=["all", "t3", "orca"],
+        default=default_host,
+        help=f"Filter catalog view to a host (default: {default_host}).",
+    )
+    parser.add_argument("--json", action="store_true", help="Output structured JSON.")
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument("--save-choice", type=Path, help="Save a validated T3 review selection for later rechecks.")
+    choices.add_argument("--reuse-choice", type=Path, help="Revalidate a prior selection on a revised checkpoint.")
+    parser.add_argument("--effort", help="Explicit new effort for --reuse-choice; also give --effort-reason.")
+    parser.add_argument("--native", action="store_true", help="Emit explicit Codex spawn arguments, without launching.")
+    parser.add_argument("--flow", metavar="FACTS|@FILE",
+                        help="Offline decision, e.g. product,data,ui or conflict or workers=3. Required with --candidate.")
+    parser.add_argument("--items", action="store_true", help="Show capability and cost by item. Add --json for both tables.")
+    parser.add_argument("--item", action="append", help="Exact T3 item ID from --items. Requires --flow and --focus.")
+    parser.add_argument("--peer", help="Alternative item ID for a joint selection.")
+    parser.add_argument("--pace", action="store_true", help="Show quota guidance only for the selected host.")
+    parser.add_argument("--sample-only", action="store_true", help="Validate one small test target only. Does not run it.")
+    parser.add_argument("--run-receipt", action="append", metavar="JSON|@FILE",
+                        help="Native execution evidence for the corresponding --record-outcome.")
+    parser.add_argument("--routine", type=int, choices=(1, 2),
+                        help="Shortlist or validate routine tasks: 1 economy none/low, "
+                             "2 by task evidence. High and above need --high-risk and --effort-reason. Add --focus for specialists.")
+    parser.add_argument("--focus", action="append",
+                        help="Show specialist evidence. Repeat or separate dimensions with commas.")
+    parser.add_argument("--equivalent", action="store_true",
+                        help="Same tier and effort only. For quota ties supply --model-reason 'common criterion | comparable evidence'.")
+    parser.add_argument("--candidate", nargs=3, action="append", metavar=("PROVIDER", "MODEL", "EFFORT"),
+                        help="Validate one T3 target chosen by task evidence. Use '-' only for fixed effort.")
+    parser.add_argument("--core", nargs="?", const="pool", choices=("pool", *CORE_DECISIONS),
+                        help="List frontier candidates. When validating, --flow supplies the substantive core decision.")
+    parser.add_argument("--record-outcome", nargs=6, action="append", metavar=("PROVIDER","MODEL","EFFORT","FOCUS","VERDICT","FILE"),
+                        help="Record pass, miss or hits/total from a verification file. Repeat to batch. No dispatch.")
+    parser.add_argument("--check-method", choices=CHECK_METHODS,
+                        help="How the evidence was checked independently. Required with --record-outcome.")
+    parser.add_argument("--review-of", metavar="FAMILY",
+                        help="Family of the author of the work under independent review, or unknown.")
+    parser.add_argument("--against", nargs=3, metavar=("PROVIDER", "MODEL", "EFFORT"),
+                        help="Feasible alternative for comparison only. Never dispatched.")
+    parser.add_argument("--model-reason", help="Task evidence favoring the choice over the alternative.")
+    parser.add_argument("--no-peer", metavar="REASON",
+                        help="Explain a single feasible choice or an explicit user constraint.")
+    parser.add_argument("--high-risk", choices=HIGH_RISKS, help="Quality or risk basis for this Tier 2 high or higher dispatch.")
+    parser.add_argument("--effort-reason",
+                        help="Tier 2 high and above: 'capability gap or risk | check' or explicit user request. "
+                             "Also explain higher efforts and choice reuse. Not forwarded to the provider.")
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=7,
+        help="Lookback days for local T3 + Orca SQLite receipts (default: 7).",
+    )
+    parser.add_argument(
+        "--provider",
+        type=str,
+        default=None,
+        help="Filter to a single providerInstanceId or Orca agent id (e.g. antigravity, codex, qoder).",
+    )
+    parser.add_argument(
+        "--allow-meta",
+        action="store_true",
+        help="With --no-peer, allow an explicitly requested confidential route.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Include legacy models and meta-router/orchestrator profiles.",
+    )
+    args = parser.parse_args()
+    if args.items and (args.host == "all" or args.flow or args.candidate or args.item or args.routine
+                       or args.pace or args.allow_meta or args.all or args.record_outcome or args.reuse_choice):
+        parser.error("--items is read-only; choose --host t3 or orca and optionally --focus, --core, --provider, --json")
+    if args.peer and not args.item:
+        parser.error("--peer requires --item")
+    if args.item:
+        if (args.host != "t3" or not args.focus or args.candidate or args.against or args.routine or args.allow_meta
+                or args.reuse_choice or args.high_risk or args.effort_reason or args.json or args.all or args.provider):
+            parser.error("use --host t3 --flow ... --focus ... --item ID with joint evidence only")
+        try:
+            args.candidate = [items.decode(key,args.host) for key in args.item]
+            args.against = items.decode(args.peer,args.host) if args.peer else None
+        except ValueError as exc:
+            parser.error(str(exc))
+    if args.high_risk and not (args.candidate or args.reuse_choice):
+        parser.error("--high-risk requires --candidate or --reuse-choice")
+    if args.focus:
+        args.focus = list(dict.fromkeys(item.strip() for arg in args.focus for item in arg.split(",")))
+        if any(f not in FOCUS_METRICS for f in args.focus):
+            parser.error("unknown --focus; choose from " + ", ".join(FOCUS_METRICS))
+    if args.native and (not (args.candidate or args.reuse_choice) or args.sample_only or args.allow_meta):
+        parser.error("--native requires a validated named Codex target, not a login probe")
+    if args.effort is not None and not args.reuse_choice:
+        parser.error("--effort is only for --reuse-choice; new candidates specify their effort directly")
+    if args.save_choice or args.reuse_choice:
+        import agent_state
+        if (not args.flow or not args.flow.startswith("@") or not args.review_of or args.host != "t3"
+                or args.sample_only or args.equivalent or args.allow_meta or args.no_peer):
+            parser.error("choice requires --host t3 --flow @FILE --review-of FAMILY and a named comparison")
+        if args.save_choice and (len(args.candidate or []) != 1 or not args.against):
+            parser.error("--save-choice requires one --candidate and --against")
+        if args.reuse_choice and (not args.effort or not (args.effort_reason or "").strip()):
+            parser.error("--reuse-choice requires --effort and --effort-reason for the current change")
+        if args.reuse_choice and any((args.candidate,args.against,args.model_reason,
+                                      args.core,args.routine,args.focus)):
+            parser.error("reselect instead of overriding an earlier choice")
+    if args.sample_only and (not args.candidate or len(args.candidate) != 1 or args.equivalent):
+        parser.error("--sample-only requires one specific --candidate")
+    if len(args.run_receipt or []) != len(args.record_outcome or []):
+        parser.error("supply one --run-receipt per --record-outcome")
+
+    if args.flow is not None:
+        if args.pace or args.record_outcome or args.check_method:
+            parser.error("flow decisions cannot change evidence or run quota probes")
+        try:
+            state = pipeline.parse_flow(args.flow)
+            decision = pipeline.plan(state)
+            if args.save_choice or args.reuse_choice:
+                if not decision.get("independent") or not decision.get("delegate") or not decision["scope"]:
+                    parser.error("choice needs a bound independent review at the current stage")
+                if args.reuse_choice:
+                    agent_state.reuse_choice(args.reuse_choice, state, decision, args)
+            if not args.candidate:
+                if (args.core or args.routine or args.provider or args.focus or args.against or args.review_of
+                        or args.no_peer or args.equivalent or args.model_reason or args.effort_reason or args.allow_meta or args.all):
+                    parser.error("use --flow alone for offline planning; use --candidate to validate a dispatch")
+                print(json.dumps(decision, ensure_ascii=False))
+                return 0
+            pipeline.bind_candidate(decision, args)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            parser.error(str(exc))
+    elif args.candidate:
+        parser.error("use --flow FACTS with --candidate to verify that this stage needs delegation")
+
+    if bool(args.record_outcome) != bool(args.check_method):
+        parser.error("use --record-outcome together with --check-method")
+    if args.pace and (args.candidate or args.record_outcome or args.core or args.routine or args.json or args.focus):
+        parser.error("use --pace separately from selection and reporting modes")
+    if args.candidate and args.host != "t3":
+        parser.error("--candidate requires --host t3")
+    if args.candidate and not (args.routine or args.core or args.no_peer or
+                               (len(args.candidate) == 1 and args.candidate[0][2] == "-")):
+        parser.error("specify --routine 1/2 or --core DECISION for automatic selection")
+    if args.core and not args.items and (args.host != "t3" or args.routine or args.provider or args.json or args.equivalent):
+        parser.error("--core requires the full T3 catalog without --routine, --provider, --json or --equivalent")
+    if not args.candidate and any(v is not None for v in (args.review_of, args.against, args.model_reason,
+                                                           args.no_peer, args.effort_reason)):
+        parser.error("review and selection arguments require --candidate")
+    if args.focus and not (args.items or args.item) and (args.json or (args.candidate and args.routine != 2)):
+        parser.error("--focus is for text briefs or --routine 2 candidates")
+    if args.equivalent and not args.candidate:
+        parser.error("--equivalent requires --candidate")
+    if args.routine and (args.host == "all" or args.json or args.all or args.allow_meta):
+        parser.error("--routine needs --host t3 or orca and cannot use --json, --all or tier overrides")
+    if args.record_outcome and (args.host == "all" or args.candidate or args.core or args.routine
+                                or args.provider or args.focus or args.json or args.all or args.allow_meta):
+        parser.error("use --record-outcome alone with a specific --host")
+    try:
+        data = collect_brief(days=max(7 if args.candidate else 1, args.days), provider_filter=None if args.candidate else args.provider, host=args.host)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.items:
+        try:
+            tables = item_tables(data, args.focus, args.core)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(tables,ensure_ascii=False,indent=2) if args.json else items.render(tables))
+    elif args.pace:
+        print("\n".join(quota_guidance(data)) or "No matching quota data.")
+    elif args.record_outcome:
+        try:
+            receipts = [json.loads(Path(x[1:]).read_text(encoding="utf-8") if x.startswith("@") else x)
+                        for x in args.run_receipt]
+            recorded = record_outcomes(data, args.record_outcome, args.check_method, receipts)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(f"Recorded {recorded} new or revised specialty outcome(s).")
+    elif args.candidate:
+        try:
+            if args.reuse_choice:
+                agent_state.check_reuse(data,args)
+            if args.item:
+                resolve_items(data,args)
+            target = select_t3_target(
+                data,
+                args.candidate,
+                joint=bool(args.item),
+                saved_choice=bool(args.reuse_choice),
+                allow_meta=args.allow_meta,
+                routine=args.routine,
+                equivalent=args.equivalent,
+                auto_selected=bool(args.item and len(args.item)>1),
+                core=args.core,
+                focuses=args.focus,
+                effort_reason=args.effort_reason,
+                high_risk=args.high_risk,
+                review_of=args.review_of,
+                against=args.against,
+                model_reason=args.model_reason,
+                no_peer=args.no_peer,
+            )
+            aliases = {target["model"]} | {m["name"] for p in data["providers"] for m in p["models"]
+                                         if m["slug"] == target["model"]}
+            if aliases.intersection(decision.get("reserved_models", [])):
+                parser.error("model already assigned to an isolated slot")
+            target = guard_target(data, target, decision, state, args.sample_only)
+            if args.save_choice or args.reuse_choice:
+                provider, peer = resolve_candidate(data, *args.against[:2], exact=bool(args.item or args.reuse_choice))
+                effort = args.against[2]
+                args.against = [provider, peer["slug"], effort]
+                if args.reuse_choice:
+                    opt = peer["t3_reasoning"]
+                    comparison = dict(providerInstanceId=provider, model=peer["slug"],
+                                      options={opt["id"]: effort} if opt else {})
+                    # Only check login recovery. Never request a business sample from a peer.
+                    guard_target(data, comparison, {"facts": [], "scope": None}, {}, False)
+            output = native_arguments(target) if args.native else target
+            if args.save_choice:
+                agent_state.save_choice(args.save_choice, state, decision, args, target)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(output, ensure_ascii=False))
+    elif args.core:
+        print(render_core(data, args.focus))
+    elif args.routine:
+        print(render_routine(data, args.routine, args.focus))
+    elif args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(render_text(data, include_all=args.all, focuses=args.focus))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
